@@ -6,7 +6,6 @@ that the loader, preprocessor and downstream RL code all agree on one
 source of truth.
 """
 
-from datetime import date
 from pathlib import Path
 
 # Repo root, derived from this file so paths work regardless of cwd.
@@ -110,10 +109,21 @@ BENCHMARK_TICKER = "^BSESN"
 # COVID crash, which matters for the turbulence-index work later on.
 START_DATE = "2015-01-01"
 
-# End date is exclusive (yfinance convention), so this pulls data up to
-# and including yesterday. Stopping short of today avoids ingesting a
-# partial bar for a session that has not closed yet.
-END_DATE = date.today().isoformat()
+# End date is exclusive (yfinance convention).
+#
+# Pinned to a fixed date rather than date.today() so the dataset is
+# reproducible. Two things make a live end date actively harmful here:
+#
+#   * yfinance retroactively rescales adjusted prices every time a
+#     dividend or split goes ex, so a refetch rewrites years of history
+#     rather than appending a row. One observed refresh changed 127,709
+#     lines across the 31 raw files.
+#   * Any figure quoted from a live dataset is tied to the day it was
+#     run, and cannot be reproduced afterwards.
+#
+# Move this forward deliberately when you want newer data, and expect
+# every metric to shift when you do.
+END_DATE = "2026-08-22"
 
 # Daily bars, matching the paper.
 INTERVAL = "1d"

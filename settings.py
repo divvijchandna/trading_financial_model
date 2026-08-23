@@ -9,25 +9,27 @@ definition removes the chance of the two drifting apart.
 Values are calibrated to Indian equities rather than taken from the
 paper unchanged; each deviation is explained below.
 
-Named settings.py rather than config.py to avoid shadowing
-data_pipeline/config.py, which is imported as "config" once the
-data_pipeline directory is on sys.path.
+Named settings.py rather than config.py to keep project-wide simulation
+economics visually distinct from the per-package config modules
+(data_pipeline/config.py, rl/config.py), which cover how the dataset is
+built and how the agent behaves respectively.
 """
 
 # Starting capital for every strategy, in rupees. Ten crore, which is
 # about $1.15M and so matches the paper's $1,000,000 in real economic
 # scale rather than copying the figure 1,000,000 literally.
 #
-# The size is load-bearing, not cosmetic. The paper caps each trade at
-# 100 shares, which works there because Dow constituents cost $50-400,
-# making a max trade roughly 0.45x a single position. This universe runs
-# up to about 13,500 rupees a share, so 100 shares costs over 13 lakh.
-# At ten crore that is 0.4x a position and the cap behaves as intended;
-# at one crore it would be 4x, and at ten lakh it would exceed the whole
-# portfolio, leaving the agent unable to place a full-size trade in a
-# third of the universe.
+# Results barely depend on this number. Positions are held in rupees
+# rather than whole shares, so returns are scale-invariant: multiplying
+# capital by a hundred leaves every reported metric essentially
+# unchanged. It is chosen for interpretability, not because the model
+# needs a particular value.
 #
-# Changing this means revisiting the share cap in the RL config.
+# It used to be load-bearing, when the RL agent inherited the paper's
+# fixed 100-share trade cap and capital had to be large enough for that
+# cap to mean anything against 13,500-rupee shares. The agent now sizes
+# trades as a fraction of portfolio value instead (see rl/config.py), so
+# that coupling is gone and capital can be set freely.
 INITIAL_CAPITAL = 100_000_000
 
 # Charged on the value of each trade, buys and sells alike.

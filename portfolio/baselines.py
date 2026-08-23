@@ -12,24 +12,19 @@ naive 1/N allocation is a famously hard benchmark to beat.
 
 Run from the repo root, after the preprocessor:
 
-    python portfolio/baselines.py
+    python -m portfolio.baselines
 
 The backtest engine and metrics here are written against an arbitrary
 weight vector so the mean-variance portfolio can reuse them.
 """
 
-import os
 import sys
 
 import numpy as np
 import pandas as pd
 
-_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, _ROOT)
-sys.path.insert(0, os.path.join(_ROOT, "data_pipeline"))
-
-import settings  # noqa: E402
-from modules.preprocessor import load_features  # noqa: E402
+import settings
+from data_pipeline.modules.preprocessor import load_features
 
 METRIC_ORDER = [
     "cumulative_return",

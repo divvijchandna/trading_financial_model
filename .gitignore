@@ -179,3 +179,15 @@ cython_debug/
 #  refer to https://docs.cursor.com/context/ignore-files
 .cursorignore
 .cursorindexingignore
+# macOS
+.DS_Store
+
+# Processed feature tables.
+# These are a deterministic function of the raw CSVs, so they are rebuilt
+# rather than stored:
+#     python -m data_pipeline.modules.preprocessor
+# The raw files under data/raw/ are deliberately NOT ignored. yfinance
+# retroactively rescales adjusted prices whenever a dividend or split
+# goes ex, and delisted tickers vanish from the API entirely, so the raw
+# pull cannot be reproduced by re-fetching it later.
+data_pipeline/data/processed/

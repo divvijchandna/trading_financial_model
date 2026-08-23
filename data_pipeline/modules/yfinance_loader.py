@@ -1,17 +1,19 @@
 import os
+
 import yfinance as yf
-import pandas as pd
+
 
 class YFinanceLoader:
     """
     Loads OHLCV data for given tickers via yfinance.
     """
 
-    def __init__(self, 
-                 tickers: list, 
-                 start_date: str, 
-                 end_date: str, 
-                 output_dir: str = "data_pipeline/data/raw/yfinance"
+    def __init__(
+        self,
+        tickers: list,
+        start_date: str,
+        end_date: str,
+        output_dir: str = "data_pipeline/data/raw/yfinance",
     ):
         self.tickers = tickers
         self.start_date = start_date
@@ -35,7 +37,7 @@ class YFinanceLoader:
                 start=self.start_date,
                 end=self.end_date,
                 interval=interval,
-                auto_adjust=True
+                auto_adjust=True,
             )
             if df.empty:
                 print(f"No data for {t}")
@@ -45,23 +47,33 @@ class YFinanceLoader:
             df = df.reset_index()
 
             # Renames columns for future standardisation
-            df = df.rename(columns={
-                'Date': 'timestamp',
-                'Open': 'open',
-                'High': 'high',
-                'Low': 'low',
-                'Close': 'close',
-                'Volume': 'volume'
-            }, errors='ignore')
+            df = df.rename(
+                columns={
+                    "Date": "timestamp",
+                    "Open": "open",
+                    "High": "high",
+                    "Low": "low",
+                    "Close": "close",
+                    "Volume": "volume",
+                },
+                errors="ignore",
+            )
 
             # Ensures that missing columns exist and have a value of NaN
-            desired_cols = ['timestamp', 'open', 'high', 'low', 'close', 'volume']
+            desired_cols = [
+                "timestamp",
+                "open",
+                "high",
+                "low",
+                "close",
+                "volume",
+            ]
             df = df.reindex(columns=desired_cols)
 
             data[t] = df
 
         return data
-    
+
     def save_to_csv(self, data_dict: dict, interval: str) -> None:
         """
         Saves each DataFrame to CSV file
@@ -71,5 +83,13 @@ class YFinanceLoader:
             safe = ticker.replace("^", "").replace("/", "_")
             fname = f"{safe}_{interval}.csv"
             path = os.path.join(self.output_dir, fname)
-            df.to_csv(path, index=False)
+            # Written to 6 significant figures rather than full float64
+            # repr. yfinance recomputes adjusted prices as raw price
+            # times a cumulative adjustment factor, and that arithmetic
+            # varies in the seventh significant figure between calls, so
+            # writing the full repr makes two fetches of identical data
+            # differ on thousands of lines. Six figures is far more
+            # precision than a price carries and makes the output
+            # byte-stable across runs.
+            df.to_csv(path, index=False, float_format="%.6g")
             print(f"Saved {ticker} ({interval}) -> {path}")

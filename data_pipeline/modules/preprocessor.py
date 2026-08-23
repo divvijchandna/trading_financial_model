@@ -8,7 +8,7 @@ ticker.
 
 Run from the repo root, after main.py:
 
-    python data_pipeline/modules/preprocessor.py
+    python -m data_pipeline.modules.preprocessor
 
 The output is sorted by (date, tic) and re-indexed so that all rows for
 a single trading day share one integer index. That lets the RL
@@ -16,16 +16,13 @@ environment pull a whole day's cross-section with df.loc[day], which is
 the access pattern the paper's implementation uses.
 """
 
-import os
 import sys
 
 import pandas as pd
 from ta.momentum import PercentagePriceOscillator, RSIIndicator
 from ta.trend import ADXIndicator, CCIIndicator, SMAIndicator
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-import config  # noqa: E402
+from data_pipeline import config
 
 OHLC = ["open", "high", "low", "close"]
 

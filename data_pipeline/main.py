@@ -5,7 +5,7 @@ Pulls daily OHLCV for the SENSEX trading universe plus the benchmark
 index and writes one CSV per ticker into the raw data directory. Run
 from the repo root:
 
-    python data_pipeline/main.py
+    python -m data_pipeline.main
 
 Prices are adjusted for splits and dividends (see YFinanceLoader). No
 cleaning, alignment or feature engineering happens here - this stage
@@ -14,8 +14,8 @@ only lands raw per-ticker files, which the preprocessor then combines.
 
 import sys
 
-import config
-from modules.yfinance_loader import YFinanceLoader
+from data_pipeline import config
+from data_pipeline.modules.yfinance_loader import YFinanceLoader
 
 
 def fetch_universe() -> dict:
