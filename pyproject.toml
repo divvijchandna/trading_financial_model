@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "trading-financial-model"
+version = "0.1.0"
+description = "Deep RL for automated stock trading on the BSE SENSEX"
+requires-python = ">=3.13"
+
+# Install into the venv in editable mode so the packages resolve from
+# anywhere:
+#
+#     pip install -e .
+#
+# Without this, the modules only import when the interpreter happens to
+# be started from the repo root, which breaks running a file directly
+# and breaks IDE run buttons.
+[tool.setuptools]
+packages = [
+    "data_pipeline",
+    "data_pipeline.modules",
+    "portfolio",
+    "rl",
+]
+py-modules = ["settings"]
+
+# Black defaults to 88 columns while flake8 defaults to 79, so the two
+# fight over any line landing in between: black joins it, flake8 then
+# rejects it, and neither will yield. Pinning black to 79 makes them
+# agree.
+[tool.black]
+line-length = 79
+
+# Run the suite with a bare `pytest` from the repo root.
+#   -q          concise output; drop it to see each test named
+#   --strict-markers  typo in a @pytest.mark name becomes an error
+#                     rather than a silently ignored marker
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q --strict-markers"
+markers = [
+    "realdata: needs the processed feature table on disk",
+]

@@ -53,6 +53,85 @@ def load_close_prices() -> pd.DataFrame:
     return prices
 
 
+def rebalance_dates(dates: pd.DatetimeIndex, freq: str) -> list:
+    """
+    Real trading days on which to rebalance, at the given cadence.
+
+    Resamples the dates onto themselves so each period yields a session
+    the market was actually open on. Using period boundaries directly
+    would produce calendar dates that never traded, including one past
+    the end of the sample.
+
+    :param dates: (index) the sample's trading days
+    :param freq: (str) pandas offset alias such as "QE"
+    :return: (list) rebalance dates, excluding the first day
+    """
+    marks = pd.Series(dates, index=dates).resample(freq).last()
+    return [d for d in marks.dropna() if d != dates[0]]
+
+
+def backtest_schedule(
+    prices: pd.DataFrame,
+    schedule: dict,
+    initial_capital: float = settings.INITIAL_CAPITAL,
+    cost_pct: float = settings.TRANSACTION_COST_PCT,
+) -> pd.Series:
+    """
+    Track a portfolio whose target weights change over time.
+
+    Positions are held in whole rupees rather than whole shares, which
+    slightly favours every passive baseline over a real implementation.
+    The agent is not held to that standard either, so the comparison
+    stays even.
+
+    :param prices: (df) pandas dataframe, dates x tickers close prices
+    :param schedule: (dict) date -> target weight array. Must include the
+        first date in prices; on every other listed date the portfolio is
+        traded back to the weights given there.
+    :param initial_capital: (float) starting capital
+    :param cost_pct: (float) fraction charged on each trade's value
+    :return: (series) portfolio value indexed by date
+    """
+    dates = prices.index
+    px = prices.to_numpy(dtype=float)
+    n_tickers = prices.shape[1]
+
+    if dates[0] not in schedule:
+        raise ValueError("Schedule must define weights for the first date.")
+
+    for when, weights in schedule.items():
+        w = np.asarray(weights, dtype=float)
+        if w.shape != (n_tickers,):
+            raise ValueError(
+                f"Expected {n_tickers} weights at {when}, got {w.shape[0]}."
+            )
+        total = w.sum()
+        if not np.isclose(total, 1.0):
+            raise ValueError(f"Weights at {when} sum to {total:.6f}, not 1.")
+
+    # Entry is a trade like any other, so it pays the same cost.
+    capital = initial_capital * (1.0 - cost_pct)
+    shares = capital * np.asarray(schedule[dates[0]], dtype=float) / px[0]
+
+    equity = np.empty(len(dates))
+    equity[0] = shares @ px[0]
+
+    for t in range(1, len(dates)):
+        value = shares @ px[t]
+
+        target = schedule.get(dates[t])
+        if target is not None:
+            w = np.asarray(target, dtype=float)
+            target_shares = value * w / px[t]
+            turnover = np.abs(target_shares - shares) @ px[t]
+            value -= turnover * cost_pct
+            shares = value * w / px[t]
+
+        equity[t] = value
+
+    return pd.Series(equity, index=dates, name="equity")
+
+
 def backtest_weights(
     prices: pd.DataFrame,
     weights,
@@ -61,12 +140,7 @@ def backtest_weights(
     rebalance: str = None,
 ) -> pd.Series:
     """
-    Track the value of a weighted portfolio through time.
-
-    Positions are held in whole rupees rather than whole shares, which
-    slightly favours every passive baseline over a real implementation.
-    The agent is not held to that standard either, so the comparison
-    stays even.
+    Track a portfolio held at one fixed set of target weights.
 
     :param prices: (df) pandas dataframe, dates x tickers close prices
     :param weights: (array) target weight per ticker, summing to 1
@@ -76,45 +150,12 @@ def backtest_weights(
         target weights on that cadence, or None to buy and hold
     :return: (series) portfolio value indexed by date
     """
-    w = np.asarray(weights, dtype=float)
-    n_tickers = prices.shape[1]
-    if w.shape != (n_tickers,):
-        raise ValueError(f"Expected {n_tickers} weights, got {w.shape[0]}.")
-    if not np.isclose(w.sum(), 1.0):
-        raise ValueError(f"Weights must sum to 1, got {w.sum():.6f}.")
-
-    px = prices.to_numpy(dtype=float)
-    dates = prices.index
-
-    # Entry is a trade like any other, so it pays the same cost.
-    capital = initial_capital * (1.0 - cost_pct)
-    shares = capital * w / px[0]
-
-    rebal_dates = set()
+    schedule = {prices.index[0]: weights}
     if rebalance is not None:
-        # Resample the dates onto themselves so each period yields a real
-        # trading day. Using the period boundaries directly would produce
-        # calendar dates the market was never open on, including one past
-        # the end of the sample.
-        marks = pd.Series(dates, index=dates).resample(rebalance).last()
-        rebal_dates = set(marks.dropna())
-        rebal_dates.discard(dates[0])
+        for when in rebalance_dates(prices.index, rebalance):
+            schedule[when] = weights
 
-    equity = np.empty(len(dates))
-    equity[0] = shares @ px[0]
-
-    for t in range(1, len(dates)):
-        value = shares @ px[t]
-
-        if dates[t] in rebal_dates:
-            target_shares = value * w / px[t]
-            turnover = np.abs(target_shares - shares) @ px[t]
-            value -= turnover * cost_pct
-            shares = value * w / px[t]
-
-        equity[t] = value
-
-    return pd.Series(equity, index=dates, name="equity")
+    return backtest_schedule(prices, schedule, initial_capital, cost_pct)
 
 
 def performance_metrics(equity: pd.Series, initial: float = None) -> dict:
@@ -132,7 +173,14 @@ def performance_metrics(equity: pd.Series, initial: float = None) -> dict:
 
     periods = settings.TRADING_DAYS_PER_YEAR
     daily = equity.pct_change().dropna()
-    years = len(equity) / periods
+
+    # Elapsed time is the number of steps between observations, not the
+    # number of observations: N daily closes span N-1 days of returns.
+    # Counting points instead overstates the horizon by one day and so
+    # understates the annualised return.
+    years = (len(equity) - 1) / periods
+    if years <= 0:
+        raise ValueError("Need at least two observations to annualise.")
 
     total = float(equity.iloc[-1]) / initial
     annual_return = total ** (1.0 / years) - 1.0
