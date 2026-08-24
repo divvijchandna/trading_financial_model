@@ -35,9 +35,29 @@ from stable_baselines3 import PPO
 from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
 
 import settings
-from data_pipeline.modules.preprocessor import load_features
+from data_pipeline.modules.preprocessor import TURBULENCE, load_features
 from rl import config as rl_config
 from rl.env import StockTradingEnv, prepare_window
+
+
+def turbulence_threshold(train_df: pd.DataFrame) -> float:
+    """
+    Calibrate the trading-halt threshold from the training period.
+
+    Taken as a quantile of turbulence over the training window only.
+    Using the whole sample would set the threshold partly according to
+    how turbulent the evaluation period turned out to be, which is
+    information the agent could not have had.
+
+    :param train_df: (df) feature rows for the training window
+    :return: (float) turbulence level above which trading halts, or None
+        when the gate is switched off
+    """
+    if not rl_config.TURBULENCE_GATE:
+        return None
+
+    per_date = train_df.drop_duplicates("date")[TURBULENCE].dropna()
+    return float(per_date.quantile(rl_config.TURBULENCE_QUANTILE))
 
 
 def make_vec_env(window: pd.DataFrame, capital: float, shares=None):
@@ -132,7 +152,14 @@ def fit(model, train_df: pd.DataFrame, timesteps: int, obs_rms=None):
     return model, stats
 
 
-def trade(model, window: pd.DataFrame, capital: float, shares, obs_rms):
+def trade(
+    model,
+    window: pd.DataFrame,
+    capital: float,
+    shares,
+    obs_rms,
+    threshold=None,
+):
     """
     Run the current policy across one window without learning.
 
@@ -144,7 +171,10 @@ def trade(model, window: pd.DataFrame, capital: float, shares, obs_rms):
     :return: (tuple) equity series, closing cash, closing holdings
     """
     env = StockTradingEnv(
-        window, initial_capital=capital, opening_shares=shares
+        window,
+        initial_capital=capital,
+        opening_shares=shares,
+        turbulence_threshold=threshold,
     )
     vec = DummyVecEnv([lambda: env])
 
@@ -174,7 +204,12 @@ def trade(model, window: pd.DataFrame, capital: float, shares, obs_rms):
     dates = window["date"].drop_duplicates().to_numpy()
     series = [opening] + values
     curve = pd.Series(series, index=dates[: len(series)])
-    return curve, last["balance"], np.asarray(last["shares"], dtype=float)
+    return (
+        curve,
+        last["balance"],
+        np.asarray(last["shares"], dtype=float),
+        last["gated_days"],
+    )
 
 
 def walk_forward(df: pd.DataFrame, initial_steps: int, refit_steps: int):
@@ -207,12 +242,29 @@ def walk_forward(df: pd.DataFrame, initial_steps: int, refit_steps: int):
         f"{rl_config.RETRAIN_EVERY} days\n"
     )
 
+    # Calibrated once, on the training window, and then held fixed for
+    # the whole evaluation. Recalibrating each quarter on newly seen
+    # data would be defensible too, but a fixed threshold is what the
+    # paper describes and keeps the gate's behaviour interpretable.
+    threshold = turbulence_threshold(train_df)
+    if threshold is None:
+        print("turbulence gate: disabled\n")
+    else:
+        halted = train_df.drop_duplicates("date")[TURBULENCE]
+        print(
+            f"turbulence gate: halt above {threshold:.1f} "
+            f"({rl_config.TURBULENCE_QUANTILE:.0%} of training, which "
+            f"flagged {int((halted >= threshold).sum())} of "
+            f"{len(halted)} training days)\n"
+        )
+
     print(f"initial fit on {initial_steps:,} steps...")
     model, obs_rms = fit(None, train_df, initial_steps)
 
     capital = settings.INITIAL_CAPITAL
     shares = None
     curves = []
+    total_gated = 0
 
     for i, (start, end) in enumerate(chunks, start=1):
         if i > 1:
@@ -224,17 +276,26 @@ def walk_forward(df: pd.DataFrame, initial_steps: int, refit_steps: int):
         window = prepare_window(
             trade_df[(trade_df["date"] >= start) & (trade_df["date"] <= end)]
         )
-        curve, capital, shares = trade(model, window, capital, shares, obs_rms)
+        curve, capital, shares, gated = trade(
+            model, window, capital, shares, obs_rms, threshold
+        )
         curves.append(curve)
+        total_gated += gated
 
+        note = f"  halted {gated:2d}d" if gated else ""
         print(
             f"  chunk {i:2d}/{len(chunks)}  "
             f"{pd.Timestamp(start).date()} -> {pd.Timestamp(end).date()}  "
-            f"value {curve.iloc[-1]:>16,.0f}"
+            f"value {curve.iloc[-1]:>16,.0f}{note}"
         )
 
     equity = pd.concat(curves)
     equity = equity[~equity.index.duplicated(keep="first")]
+    print(
+        f"\nturbulence halted trading on {total_gated} of "
+        f"{len(trade_dates)} sessions "
+        f"({total_gated / len(trade_dates):.1%})"
+    )
     return equity, model
 
 

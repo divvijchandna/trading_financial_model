@@ -21,7 +21,10 @@ import pytest
 
 from data_pipeline import config
 from data_pipeline.modules.preprocessor import (
+    FEATURE_COLUMNS,
     INDICATORS,
+    TURBULENCE,
+    add_turbulence,
     add_indicators,
     align_calendar,
     build_panel,
@@ -247,13 +250,129 @@ def test_indicators_are_scale_free(panel, tickers):
 
 
 # ---------------------------------------------------------------------
+# Turbulence
+# ---------------------------------------------------------------------
+
+
+def test_turbulence_is_one_value_per_date(panel, tickers):
+    """
+    Turbulence is market-wide, so every ticker shares the day's reading.
+
+    It is not a per-stock feature, and treating it as one would be a
+    category error - the gate is a statement about the market, not about
+    any individual holding.
+    """
+    out = add_turbulence(add_indicators(align_calendar(panel, tickers)))
+
+    per_date = out.groupby("date")[TURBULENCE].nunique(dropna=False)
+    assert (per_date == 1).all()
+
+
+def test_turbulence_is_never_negative(panel, tickers):
+    """
+    A Mahalanobis distance cannot be negative.
+
+    A negative reading would mean the covariance estimate was not
+    positive definite, which would make the whole index meaningless.
+    """
+    out = add_turbulence(add_indicators(align_calendar(panel, tickers)))
+    defined = out[TURBULENCE].dropna()
+
+    assert len(defined) > 0
+    assert (defined >= 0).all()
+
+
+def test_turbulence_stays_out_of_the_observation(panel, tickers):
+    """
+    Turbulence must not reach the agent as a feature.
+
+    It drives a mechanical halt instead. If it crept into INDICATORS the
+    policy would start observing it, which is a different experiment
+    from the paper's, and the observation dimension would change
+    underneath any already-trained model.
+    """
+    assert TURBULENCE not in INDICATORS
+    assert TURBULENCE in FEATURE_COLUMNS
+
+
+def test_turbulence_matches_a_hand_calculation(panel, tickers, monkeypatch):
+    """
+    The index equals the Mahalanobis distance, computed independently.
+
+    Pins the formula rather than just its shape, and specifically pins
+    which observations go into the estimate: the mean and covariance must
+    come from days STRICTLY BEFORE the one being scored. Folding the
+    day's own return into them is a subtle self-reference that dampens
+    exactly the outliers the gate exists to detect - and it survives a
+    future-corruption test, because it leaks sideways rather than
+    backwards.
+    """
+    lookback = 60
+    monkeypatch.setattr(config, "TURBULENCE_LOOKBACK", lookback)
+
+    aligned = align_calendar(panel, tickers)
+    out = add_turbulence(add_indicators(aligned))
+
+    prices = aligned.pivot(index="date", columns="tic", values="close")
+    prices = prices.sort_index()
+    returns = prices.pct_change().dropna()
+
+    got = out.drop_duplicates("date").set_index("date")[TURBULENCE]
+
+    # Check several dates, including the very first defined one.
+    for i in (lookback, lookback + 1, lookback + 25):
+        history = returns.iloc[:i]
+        today = returns.iloc[i].to_numpy()
+        deviation = today - history.mean().to_numpy()
+        expected = float(
+            deviation @ np.linalg.solve(history.cov().to_numpy(), deviation)
+        )
+
+        when = prices.index[i + 1]
+        assert got.loc[when] == pytest.approx(expected, rel=1e-9)
+
+
+def test_turbulence_does_not_look_ahead(panel, tickers, monkeypatch):
+    """
+    A date's reading depends only on prices up to that date.
+
+    Corrupting the tail of the panel must leave earlier readings
+    untouched. This is the property the whole risk control rests on: a
+    gate informed by future prices would "protect" the agent from
+    crashes it could not have seen coming, and would look spectacular in
+    a backtest while being worthless live.
+    """
+    # A shorter lookback than production uses, so the 400-day synthetic
+    # panel has defined readings on both sides of the cutoff.
+    monkeypatch.setattr(config, "TURBULENCE_LOOKBACK", 60)
+
+    aligned = add_indicators(align_calendar(panel, tickers))
+    baseline = add_turbulence(aligned).drop_duplicates("date")
+    baseline = baseline.set_index("date")[TURBULENCE]
+
+    cutoff = baseline.index[len(baseline) // 2]
+    tampered = aligned.copy()
+    mask = tampered["date"] > cutoff
+    tampered.loc[mask, ["open", "high", "low", "close"]] *= 4.0
+
+    after = add_turbulence(tampered).drop_duplicates("date")
+    after = after.set_index("date")[TURBULENCE]
+
+    before_cut = baseline.loc[baseline.index <= cutoff].dropna()
+    assert len(before_cut) > 0
+    pd.testing.assert_series_equal(
+        before_cut, after.loc[before_cut.index], check_names=False
+    )
+
+
+# ---------------------------------------------------------------------
 # Warm-up
 # ---------------------------------------------------------------------
 
 
 def test_warmup_removes_the_configured_number_of_dates(panel, tickers):
     """Exactly INDICATOR_WARMUP dates come off the front."""
-    featured = add_indicators(align_calendar(panel, tickers))
+    featured = add_turbulence(add_indicators(align_calendar(panel, tickers)))
     before = featured["date"].nunique()
 
     out = drop_warmup(featured)
@@ -263,9 +382,11 @@ def test_warmup_removes_the_configured_number_of_dates(panel, tickers):
 
 def test_no_undefined_indicators_survive_warmup(panel, tickers):
     """Nothing null remains once the warm-up window is gone."""
-    out = drop_warmup(add_indicators(align_calendar(panel, tickers)))
+    out = drop_warmup(
+        add_turbulence(add_indicators(align_calendar(panel, tickers)))
+    )
 
-    assert not out[INDICATORS].isna().any().any()
+    assert not out[FEATURE_COLUMNS].isna().any().any()
 
 
 def test_short_warmup_is_rejected(panel, tickers, monkeypatch):
@@ -276,7 +397,7 @@ def test_short_warmup_is_rejected(panel, tickers, monkeypatch):
     instead of NaN, so a null check alone would wave through dozens of
     fabricated readings telling the agent a stock has no trend.
     """
-    featured = add_indicators(align_calendar(panel, tickers))
+    featured = add_turbulence(add_indicators(align_calendar(panel, tickers)))
     monkeypatch.setattr(config, "INDICATOR_WARMUP", 10)
 
     with pytest.raises(ValueError, match="INDICATOR_WARMUP"):
@@ -298,7 +419,10 @@ def test_adx_zero_guard_fires_when_adx_is_binding(panel, tickers, monkeypatch):
     """
     monkeypatch.setattr(config, "MA_FAST_WINDOW", 5)
     monkeypatch.setattr(config, "MA_SLOW_WINDOW", 20)
-    featured = add_indicators(align_calendar(panel, tickers))
+    # Turbulence normally needs a year of history, which would make it
+    # the binding constraint instead and trip the null check first.
+    monkeypatch.setattr(config, "TURBULENCE_LOOKBACK", 20)
+    featured = add_turbulence(add_indicators(align_calendar(panel, tickers)))
 
     # 40 clears every null (the slowest is PPO at ~35) but leaves ADX
     # still emitting zeros, which run to 59.
@@ -315,9 +439,11 @@ def test_configured_warmup_covers_every_indicator(panel, tickers):
     Guards the constant itself: adding a longer-window indicator without
     raising INDICATOR_WARMUP would otherwise be caught only by chance.
     """
-    out = drop_warmup(add_indicators(align_calendar(panel, tickers)))
+    out = drop_warmup(
+        add_turbulence(add_indicators(align_calendar(panel, tickers)))
+    )
 
-    assert not out[INDICATORS].isna().any().any()
+    assert not out[FEATURE_COLUMNS].isna().any().any()
     assert not (out["adx"] == 0).any()
     assert config.INDICATOR_WARMUP >= 2 * config.ADX_WINDOW
     assert config.INDICATOR_WARMUP >= config.MA_SLOW_WINDOW
@@ -335,7 +461,9 @@ def test_finalise_indexes_by_trading_day(panel, tickers):
     The environment pulls a whole cross-section with df.loc[day], so
     this index is a load-bearing part of the contract, not a detail.
     """
-    out = finalise(add_indicators(align_calendar(panel, tickers)))
+    out = finalise(
+        add_turbulence(add_indicators(align_calendar(panel, tickers)))
+    )
 
     assert out.index.min() == 0
     assert out.index.max() == out["date"].nunique() - 1
@@ -347,7 +475,9 @@ def test_finalise_indexes_by_trading_day(panel, tickers):
 
 def test_finalise_sorts_by_date_then_ticker(panel, tickers):
     """Ordering is deterministic, so positions map to the same stock."""
-    out = finalise(add_indicators(align_calendar(panel, tickers)))
+    out = finalise(
+        add_turbulence(add_indicators(align_calendar(panel, tickers)))
+    )
 
     assert out["date"].is_monotonic_increasing
     for day in (0, 5, out.index.max()):

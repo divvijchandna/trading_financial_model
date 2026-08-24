@@ -130,6 +130,7 @@ def walk_forward_schedule(
     solver: str = "min_variance",
     lookback: int = COVARIANCE_LOOKBACK,
     freq: str = REBALANCE_FREQ,
+    start=None,
 ) -> dict:
     """
     Build a rebalance schedule using only data available at each point.
@@ -138,6 +139,11 @@ def walk_forward_schedule(
     :param solver: (str) "min_variance" or "max_sharpe"
     :param lookback: (int) trailing sessions used to estimate covariance
     :param freq: (str) rebalance cadence as a pandas offset alias
+    :param start: (str) first date to hold weights on, so the schedule
+        can be anchored to an evaluation window rather than to wherever
+        the lookback happens to end. Pass the whole price history even
+        when starting late: the extra history is what the covariance is
+        estimated from, and starting later means a better estimate.
     :return: (dict) date -> weights, starting at the first tradeable date
     """
     returns = prices.pct_change().dropna()
@@ -149,8 +155,14 @@ def walk_forward_schedule(
             f"got {len(dates)}."
         )
 
-    # First date on which a full lookback window exists behind us.
+    # First date on which a full lookback window exists behind us, moved
+    # later if the caller asked for a specific start.
     start_idx = lookback
+    if start is not None:
+        start_idx = max(start_idx, dates.searchsorted(pd.Timestamp(start)))
+        if start_idx >= len(dates):
+            raise ValueError(f"start {start} is beyond the price history.")
+
     points = [dates[start_idx]] + [
         d for d in rebalance_dates(dates, freq) if d > dates[start_idx]
     ]

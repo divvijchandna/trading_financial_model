@@ -153,6 +153,29 @@ SEED = 0
 # scaled.
 NORMALISE_OBSERVATIONS = True
 
+# ---------------------------------------------------------------------
+# Turbulence gate
+# ---------------------------------------------------------------------
+# The paper's risk control. When the turbulence index exceeds a
+# threshold the agent stops buying and liquidates what it holds,
+# resuming only once the market calms. This is what the paper credits
+# for surviving March 2020 with a -9.7% drawdown against the index's
+# -37.1%.
+#
+# It is a MECHANICAL OVERRIDE, not an observation. The policy never sees
+# turbulence and cannot learn to anticipate it; the gate simply
+# overrules whatever action was chosen. Feeding it to the network
+# instead would be a different experiment - probably an interesting one,
+# but it would no longer isolate the effect of the risk control.
+TURBULENCE_GATE = True
+
+# Quantile of TRAINING-period turbulence used as the threshold, as in
+# the reference. Calibrating on the training window only matters: the
+# 90th percentile of the full sample would be set partly by how
+# turbulent the evaluation period turned out, which the agent cannot
+# know at the time.
+TURBULENCE_QUANTILE = 0.90
+
 # Directories for saved policies and equity curves.
 MODEL_DIR = "rl/trained_models"
 RESULTS_DIR = "rl/results"

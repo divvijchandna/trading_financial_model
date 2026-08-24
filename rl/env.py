@@ -28,7 +28,7 @@ import pandas as pd
 from gymnasium import spaces
 
 import settings
-from data_pipeline.modules.preprocessor import INDICATORS
+from data_pipeline.modules.preprocessor import INDICATORS, TURBULENCE
 from rl import config as rl_config
 
 
@@ -67,6 +67,7 @@ class StockTradingEnv(gym.Env):
         cost_pct: float = settings.TRANSACTION_COST_PCT,
         reward_scaling: float = rl_config.REWARD_SCALING,
         opening_shares=None,
+        turbulence_threshold: float = None,
     ):
         """
         :param df: (df) feature table covering this episode's window,
@@ -80,6 +81,9 @@ class StockTradingEnv(gym.Env):
             the portfolio has to continue across the boundary - resetting
             to all cash each quarter would silently liquidate the book
             and invent a new equity curve.
+        :param turbulence_threshold: (float) reading above which trading
+            halts, or None to disable the gate. Must be calibrated on
+            training data only.
         """
         super().__init__()
 
@@ -111,10 +115,25 @@ class StockTradingEnv(gym.Env):
         self._features = np.empty(
             (self.n_days, self.n_stocks * len(INDICATORS))
         )
+        self._turbulence = np.zeros(self.n_days)
+        has_turbulence = TURBULENCE in df.columns
+
         for day in range(self.n_days):
             rows = df.loc[day].sort_values("tic")
             self._prices[day] = rows["close"].to_numpy()
             self._features[day] = rows[INDICATORS].to_numpy().T.reshape(-1)
+            if has_turbulence:
+                # One market-wide value per date, repeated across the
+                # day's rows, so any row will do.
+                self._turbulence[day] = rows[TURBULENCE].iloc[0]
+
+        self.turbulence_threshold = turbulence_threshold
+        if turbulence_threshold is not None and not has_turbulence:
+            raise ValueError(
+                "A turbulence threshold was given but the panel has no "
+                f"'{TURBULENCE}' column. Rebuild the feature table."
+            )
+        self.gated_days = 0
 
         self.action_space = spaces.Box(
             low=-1.0, high=1.0, shape=(self.n_stocks,), dtype=np.float32
@@ -240,6 +259,7 @@ class StockTradingEnv(gym.Env):
         self.shares = self.opening_shares.copy()
         self.cost_paid = 0.0
         self.trades = 0
+        self.gated_days = 0
         self.asset_memory = [self._portfolio_value()]
         self.action_memory = []
 
@@ -258,18 +278,36 @@ class StockTradingEnv(gym.Env):
         self.action_memory.append(action.copy())
 
         opening_value = self._portfolio_value()
-        budget = rl_config.max_trade_value(opening_value)
-        amounts = action * budget
+        gated = (
+            self.turbulence_threshold is not None
+            and self._turbulence[self.day] >= self.turbulence_threshold
+        )
 
-        # Sells first, largest first, so their proceeds can fund the
-        # buys that follow within this same step.
-        order = np.argsort(amounts)
-        for i in order:
-            if amounts[i] < 0:
-                self._sell(i, -amounts[i])
-        for i in order[::-1]:
-            if amounts[i] > 0:
-                self._buy(i, amounts[i])
+        if gated:
+            # Extreme conditions: the chosen action is discarded, the
+            # book is sold down to cash, and nothing is bought. The
+            # per-trade cap is deliberately bypassed - it exists to stop
+            # the agent taking oversized positions, whereas this is an
+            # exit, and rationing it over dozens of days would defeat
+            # the purpose.
+            self.gated_days += 1
+            for i in range(self.n_stocks):
+                held = self.shares[i]
+                if held > 0:
+                    self._sell(i, held * self._prices[self.day][i])
+        else:
+            budget = rl_config.max_trade_value(opening_value)
+            amounts = action * budget
+
+            # Sells first, largest first, so their proceeds can fund the
+            # buys that follow within this same step.
+            order = np.argsort(amounts)
+            for i in order:
+                if amounts[i] < 0:
+                    self._sell(i, -amounts[i])
+            for i in order[::-1]:
+                if amounts[i] > 0:
+                    self._buy(i, amounts[i])
 
         # Prices move to the next day; holdings are revalued there.
         self.day += 1
@@ -285,6 +323,8 @@ class StockTradingEnv(gym.Env):
         # evaluation needs the closing book to open the next window with.
         info = {
             "portfolio_value": closing_value,
+            "gated": gated,
+            "gated_days": self.gated_days,
             "balance": self.balance,
             "shares": self.shares.copy(),
             "cost_paid": self.cost_paid,

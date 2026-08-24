@@ -188,6 +188,13 @@ ADX_WINDOW = 30
 MA_FAST_WINDOW = 50
 MA_SLOW_WINDOW = 200
 
+# Sessions of history required before the turbulence index is defined.
+# The reference used 252; 247 keeps it at one Indian trading year, in
+# line with every other window here. Turbulence needs enough history to
+# estimate a 30x30 covariance, so this is the longest warm-up of
+# anything in the pipeline apart from the slow moving average.
+TURBULENCE_LOOKBACK = 247
+
 # Longest lookback any indicator needs, used to drop the warm-up period
 # where indicator values are not yet meaningful. The slow moving average
 # is the binding constraint at 200 bars. ADX is next and needs roughly
@@ -208,5 +215,8 @@ _WARMUPS = (
     CCI_WINDOW,
     2 * ADX_WINDOW,
     MA_SLOW_WINDOW,
+    # Turbulence consumes one return per session, so it needs one more
+    # session than its lookback before the first reading exists.
+    TURBULENCE_LOOKBACK + 1,
 )
 INDICATOR_WARMUP = max(_WARMUPS)

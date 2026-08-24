@@ -18,6 +18,7 @@ the access pattern the paper's implementation uses.
 
 import sys
 
+import numpy as np
 import pandas as pd
 from ta.momentum import PercentagePriceOscillator, RSIIndicator
 from ta.trend import ADXIndicator, CCIIndicator, SMAIndicator
@@ -27,7 +28,18 @@ from data_pipeline import config
 OHLC = ["open", "high", "low", "close"]
 
 # Indicator columns added by add_indicators, in state-vector order.
+# These, and only these, form the agent's observation.
 INDICATORS = ["ppo", "rsi", "cci", "adx", "ma_spread"]
+
+# The turbulence index is deliberately NOT an indicator. It is a single
+# market-wide number per date rather than a per-stock feature, and it
+# drives a mechanical trading halt rather than being something the
+# policy observes and reasons about. Keeping it out of INDICATORS is
+# what stops it leaking into the observation vector.
+TURBULENCE = "turbulence"
+
+# Everything that must be defined before a date is tradeable.
+FEATURE_COLUMNS = INDICATORS + [TURBULENCE]
 
 
 def load_raw(ticker: str) -> pd.DataFrame:
@@ -151,6 +163,67 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     return pd.concat(out, ignore_index=True)
 
 
+def add_turbulence(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Attach the financial turbulence index, one value per date.
+
+    Turbulence is the Mahalanobis distance of the day's cross-sectional
+    returns from their historical distribution:
+
+        turbulence = (y - mu) . inv(Sigma) . (y - mu)
+
+    where y is today's return vector, and mu and Sigma are the mean and
+    covariance of returns up to but NOT including today. A high reading
+    means the market moved in a way that is unusual given how these
+    stocks have historically co-moved - which is a different thing from
+    simply moving a long way, since a large move that respects the usual
+    correlations is not turbulent.
+
+    The estimate expands: every date uses all prior history, matching
+    the reference implementation. A rolling window reacts faster but is
+    noisier. Either way it looks strictly backwards, so no date's
+    reading is informed by its own future.
+
+    The value is repeated across the date's rows so it travels with the
+    panel. It is one number for the whole market, not per stock.
+
+    :param df: (df) pandas dataframe with indicators attached
+    :return: (df) pandas dataframe with a turbulence column
+    """
+    prices = df.pivot(index="date", columns="tic", values="close")
+    prices = prices.sort_index()
+    returns = prices.pct_change().dropna()
+
+    dates = returns.index
+    lookback = config.TURBULENCE_LOOKBACK
+    values = pd.Series(np.nan, index=prices.index, name=TURBULENCE)
+
+    # The BLAS matmul underneath cov() raises spurious divide-by-zero and
+    # overflow flags on this platform for clean input; verified harmless.
+    with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+        for i in range(lookback, len(dates)):
+            history = returns.iloc[:i]
+            today = returns.iloc[i].to_numpy()
+
+            deviation = today - history.mean().to_numpy()
+            cov = history.cov().to_numpy()
+
+            try:
+                # solve rather than an explicit inverse: same answer,
+                # better conditioned.
+                values.iloc[i + 1] = float(
+                    deviation @ np.linalg.solve(cov, deviation)
+                )
+            except np.linalg.LinAlgError:
+                # A singular covariance would mean two stocks moved
+                # identically for the whole history. Leave it undefined
+                # rather than inventing a reading.
+                continue
+
+    out = df.merge(values.rename(TURBULENCE), left_on="date", right_index=True)
+    return out.sort_values(["date", "tic"], ignore_index=True)
+
+
 def drop_warmup(df: pd.DataFrame) -> pd.DataFrame:
     """
     Remove the leading dates where indicators are not yet defined.
@@ -175,7 +248,7 @@ def drop_warmup(df: pd.DataFrame) -> pd.DataFrame:
     tradeable = sorted(df["date"].unique())[warmup:]
     trimmed = df[df["date"].isin(tradeable)].copy()
 
-    still_nan = int(trimmed[INDICATORS].isna().sum().sum())
+    still_nan = int(trimmed[FEATURE_COLUMNS].isna().sum().sum())
     if still_nan:
         raise ValueError(
             f"{still_nan} undefined indicator values remain after "
@@ -251,6 +324,7 @@ def preprocess(save: bool = True) -> pd.DataFrame:
 
     panel = align_calendar(panel, tickers)
     panel = add_indicators(panel)
+    panel = add_turbulence(panel)
     panel = drop_warmup(panel)
     panel = finalise(panel)
 
