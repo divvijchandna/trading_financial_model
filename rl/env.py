@@ -65,9 +65,10 @@ class StockTradingEnv(gym.Env):
         df: pd.DataFrame,
         initial_capital: float = settings.INITIAL_CAPITAL,
         cost_pct: float = settings.TRANSACTION_COST_PCT,
-        reward_scaling: float = rl_config.REWARD_SCALING,
+        reward_scaling: float = None,
         opening_shares=None,
         turbulence_threshold: float = None,
+        reward_mode: str = None,
     ):
         """
         :param df: (df) feature table covering this episode's window,
@@ -94,6 +95,19 @@ class StockTradingEnv(gym.Env):
 
         self.initial_capital = float(initial_capital)
         self.cost_pct = float(cost_pct)
+
+        self.reward_mode = reward_mode or rl_config.REWARD_MODE
+        if self.reward_mode not in ("excess", "absolute"):
+            raise ValueError(
+                f"reward_mode must be 'excess' or 'absolute', got "
+                f"{self.reward_mode!r}."
+            )
+        if reward_scaling is None:
+            reward_scaling = (
+                rl_config.EXCESS_REWARD_SCALING
+                if self.reward_mode == "excess"
+                else rl_config.REWARD_SCALING
+            )
         self.reward_scaling = float(reward_scaling)
 
         if opening_shares is None:
@@ -134,6 +148,15 @@ class StockTradingEnv(gym.Env):
                 f"'{TURBULENCE}' column. Rebuild the feature table."
             )
         self.gated_days = 0
+
+        # Equal-weight return of the universe for each step, used as the
+        # yardstick when the reward is an excess return. Element t is the
+        # benchmark's move from day t to day t+1, matching the interval
+        # over which the agent's own step is scored.
+        self._benchmark_step = np.zeros(self.n_days)
+        if self.n_days > 1:
+            growth = self._prices[1:] / self._prices[:-1] - 1.0
+            self._benchmark_step[:-1] = growth.mean(axis=1)
 
         self.action_space = spaces.Box(
             low=-1.0, high=1.0, shape=(self.n_stocks,), dtype=np.float32
@@ -310,11 +333,22 @@ class StockTradingEnv(gym.Env):
                     self._buy(i, amounts[i])
 
         # Prices move to the next day; holdings are revalued there.
+        traded_on = self.day
         self.day += 1
         closing_value = self._portfolio_value()
         self.asset_memory.append(closing_value)
 
-        reward = (closing_value - opening_value) * self.reward_scaling
+        if self.reward_mode == "excess":
+            # Score only what the agent is responsible for. The common
+            # market move is subtracted out, so beating the equal-weight
+            # portfolio is what earns reward, and simply being long earns
+            # nothing.
+            own = closing_value / opening_value - 1.0
+            benchmark = self._benchmark_step[traded_on]
+            reward = (own - benchmark) * self.reward_scaling
+        else:
+            reward = (closing_value - opening_value) * self.reward_scaling
+
         terminated = self.day >= self.n_days - 1
 
         # The full position travels in the info dict because vectorised

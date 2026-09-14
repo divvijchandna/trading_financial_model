@@ -3,8 +3,9 @@ Walk-forward PPO training and trading.
 
 Run from the repo root, after the preprocessor:
 
-    python -m rl.train_ppo --smoke      quick end-to-end check
-    python -m rl.train_ppo              full run
+    python -m rl.train_ppo --smoke          quick end-to-end check
+    python -m rl.train_ppo                  full run, validation phase
+    python -m rl.train_ppo --phase test     full run, held-out test phase
 
 The paper continues training the agent during the trading stage so it
 tracks changing market dynamics. Done carelessly that is simply
@@ -28,6 +29,7 @@ import argparse
 import copy
 import os
 import sys
+import time
 
 import numpy as np
 import pandas as pd
@@ -37,6 +39,7 @@ from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
 import settings
 from data_pipeline.modules.preprocessor import TURBULENCE, load_features
 from rl import config as rl_config
+from rl import manifest
 from rl.env import StockTradingEnv, prepare_window
 
 
@@ -119,7 +122,13 @@ def quarter_bounds(trade_dates, step: int) -> list:
     return bounds
 
 
-def fit(model, train_df: pd.DataFrame, timesteps: int, obs_rms=None):
+def fit(
+    model,
+    train_df: pd.DataFrame,
+    timesteps: int,
+    obs_rms=None,
+    seed: int = None,
+):
     """
     Fit PPO on a training window, warm-starting when a model exists.
 
@@ -139,7 +148,7 @@ def fit(model, train_df: pd.DataFrame, timesteps: int, obs_rms=None):
         model = PPO(
             "MlpPolicy",
             env,
-            seed=rl_config.SEED,
+            seed=rl_config.SEED if seed is None else seed,
             verbose=0,
             **rl_config.PPO_KWARGS,
         )
@@ -212,19 +221,35 @@ def trade(
     )
 
 
-def walk_forward(df: pd.DataFrame, initial_steps: int, refit_steps: int):
+def walk_forward(
+    df: pd.DataFrame,
+    initial_steps: int,
+    refit_steps: int,
+    seed: int = None,
+    phase: str = rl_config.DEFAULT_PHASE,
+):
     """
     Train, then trade the held-out period quarter by quarter.
 
     :param df: (df) the whole feature table
     :param initial_steps: (int) timesteps for the first fit
     :param refit_steps: (int) timesteps for each quarterly refit
+    :param phase: (str) which entry of rl_config.PHASES to run
     :return: (tuple) equity series across the trade period, and the model
     """
-    train_df = df[df["date"] <= rl_config.TRAIN_END]
-    trade_df = df[df["date"] >= rl_config.TRADE_START]
+    window = rl_config.PHASES[phase]
+
+    # Anything after the phase's trade window is dropped outright rather
+    # than merely not traded, so no later code path - a refit, a
+    # threshold, a scaler - can reach it by accident.
+    if window["trade_end"] is not None:
+        df = df[df["date"] <= window["trade_end"]]
+
+    train_df = df[df["date"] <= window["train_end"]]
+    trade_df = df[df["date"] >= window["trade_start"]]
     trade_dates = np.array(sorted(trade_df["date"].unique()))
 
+    print(f"phase: {phase}")
     print(
         f"train: {train_df['date'].min().date()} -> "
         f"{train_df['date'].max().date()} "
@@ -259,7 +284,7 @@ def walk_forward(df: pd.DataFrame, initial_steps: int, refit_steps: int):
         )
 
     print(f"initial fit on {initial_steps:,} steps...")
-    model, obs_rms = fit(None, train_df, initial_steps)
+    model, obs_rms = fit(None, train_df, initial_steps, seed=seed)
 
     capital = settings.INITIAL_CAPITAL
     shares = None
@@ -271,7 +296,7 @@ def walk_forward(df: pd.DataFrame, initial_steps: int, refit_steps: int):
             # Everything strictly before this chunk is now fair game to
             # learn from, including the quarters already traded.
             seen = df[df["date"] < start]
-            model, obs_rms = fit(model, seen, refit_steps, obs_rms)
+            model, obs_rms = fit(model, seen, refit_steps, obs_rms, seed=seed)
 
         window = prepare_window(
             trade_df[(trade_df["date"] >= start) & (trade_df["date"] <= end)]
@@ -296,7 +321,18 @@ def walk_forward(df: pd.DataFrame, initial_steps: int, refit_steps: int):
         f"{len(trade_dates)} sessions "
         f"({total_gated / len(trade_dates):.1%})"
     )
-    return equity, model
+    stats = {
+        "phase": phase,
+        "train_start": str(train_df["date"].min().date()),
+        "train_end": str(train_df["date"].max().date()),
+        "trade_start": str(pd.Timestamp(trade_dates[0]).date()),
+        "trade_end": str(pd.Timestamp(trade_dates[-1]).date()),
+        "turbulence_threshold": threshold,
+        "gated_days": total_gated,
+        "trade_sessions": len(trade_dates),
+        "chunks": len(chunks),
+    }
+    return equity, model, stats
 
 
 def main(argv=None) -> int:
@@ -320,6 +356,30 @@ def main(argv=None) -> int:
         default=rl_config.TIMESTEPS_RETRAIN,
         help="timesteps for each quarterly refit",
     )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=rl_config.SEED,
+        help=(
+            "random seed. Outcomes are strongly path-dependent, so a "
+            "single run is one draw - sweep several seeds before "
+            "comparing configurations"
+        ),
+    )
+    parser.add_argument(
+        "--tag",
+        default=None,
+        help="run label, used for the model, curve and manifest names",
+    )
+    parser.add_argument(
+        "--phase",
+        choices=sorted(rl_config.PHASES),
+        default=rl_config.DEFAULT_PHASE,
+        help=(
+            "validate (default) for comparing configurations; test only "
+            "once, for the final configuration"
+        ),
+    )
     args = parser.parse_args(argv)
 
     initial_steps, refit_steps = args.timesteps, args.retrain_timesteps
@@ -327,24 +387,62 @@ def main(argv=None) -> int:
         initial_steps, refit_steps = 2048, 512
         print("SMOKE RUN - timestep budget is far too small to learn\n")
 
+    if args.phase == "test" and not args.smoke:
+        print(
+            "TEST PHASE - this trades the held-out window. Use it for a "
+            "final configuration, not to choose between candidates.\n"
+        )
+
+    tag = args.tag or ("smoke" if args.smoke else "ppo")
+    print(f"run '{tag}', seed {args.seed}\n")
+
     df = load_features()
-    equity, model = walk_forward(df, initial_steps, refit_steps)
+    started = time.time()
+    equity, model, stats = walk_forward(
+        df, initial_steps, refit_steps, seed=args.seed, phase=args.phase
+    )
+    duration = time.time() - started
 
     os.makedirs(rl_config.MODEL_DIR, exist_ok=True)
     os.makedirs(rl_config.RESULTS_DIR, exist_ok=True)
 
-    tag = "smoke" if args.smoke else "ppo"
     model_path = os.path.join(rl_config.MODEL_DIR, f"{tag}_walkforward")
     curve_path = os.path.join(rl_config.RESULTS_DIR, f"{tag}_equity.csv")
 
     model.save(model_path)
     equity.to_csv(curve_path, header=["portfolio_value"])
 
+    # Record what produced this result while it is still to hand. A
+    # number without its configuration is not a finding, and after a few
+    # experiments nobody remembers which run had which settings.
+    runtime = dict(stats)
+    runtime.update(
+        {
+            "timesteps_initial": initial_steps,
+            "timesteps_retrain": refit_steps,
+            "total_timesteps": initial_steps
+            + refit_steps * max(stats["chunks"] - 1, 0),
+            "duration_sec": round(duration, 1),
+            "smoke": args.smoke,
+        }
+    )
+    record = manifest.collect(tag, args.seed, runtime)
     total = equity.iloc[-1] / settings.INITIAL_CAPITAL - 1.0
+    path = manifest.save(
+        record,
+        {
+            "final_value": float(equity.iloc[-1]),
+            "cumulative_return": float(total),
+            "gated_days": stats["gated_days"],
+        },
+    )
+
     print(f"\nfinal value : {equity.iloc[-1]:,.0f}")
     print(f"total return: {total:.1%}")
-    print(f"model  -> {model_path}.zip")
-    print(f"equity -> {curve_path}")
+    print(f"took        : {duration/60:.1f} min")
+    print(f"model    -> {model_path}.zip")
+    print(f"equity   -> {curve_path}")
+    print(f"manifest -> {path}")
     return 0
 
 

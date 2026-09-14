@@ -40,6 +40,7 @@ from portfolio.mean_variance import (  # noqa: E402
     walk_forward_schedule,
 )
 from rl import config as rl_config  # noqa: E402
+from rl import manifest  # noqa: E402
 
 
 def load_agent_curve(tag: str) -> pd.Series:
@@ -231,6 +232,34 @@ def main(argv=None) -> int:
     print(
         f"the agent {verdict} every baseline "
         f"(rank {agent_rank} of {len(ranked)})"
+    )
+
+    # Write the scored metrics back onto the run that produced the
+    # curve, so the manifest holds configuration and outcome together.
+    # The baselines are stored too: they depend on the window traded,
+    # so the agent's Sharpe only means something next to theirs.
+    agent_metrics = performance_metrics(
+        agent, initial=settings.INITIAL_CAPITAL
+    )
+    baseline_metrics = {
+        name: {
+            k: float(v)
+            for k, v in performance_metrics(
+                curve, initial=settings.INITIAL_CAPITAL
+            ).items()
+        }
+        for name, curve in curves.items()
+        if name != label
+    }
+    manifest.attach_results(
+        args.tag,
+        {
+            **{k: float(v) for k, v in agent_metrics.items()},
+            "sharpe_rank": agent_rank,
+            "strategies_compared": len(ranked),
+            "beat_all_baselines": agent_rank == 1,
+            "baselines": baseline_metrics,
+        },
     )
 
     os.makedirs(rl_config.RESULTS_DIR, exist_ok=True)

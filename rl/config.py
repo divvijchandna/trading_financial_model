@@ -80,30 +80,80 @@ ALLOW_FRACTIONAL_SHARES = True
 # ---------------------------------------------------------------------
 # Reward
 # ---------------------------------------------------------------------
-# The raw reward is the day's change in portfolio value, in rupees,
-# which runs to six figures and would swamp PPO's value function. The
-# paper scales by 1e-4 against $1,000,000 of capital, putting a typical
-# daily move near 1.
+# How the agent is graded each step.
 #
-# Derived from the capital rather than hardcoded, so the reward stays
-# order-1 if the capital changes. A typical daily move is about 1% of
-# the portfolio, so dividing by that lands in the same place: at ten
-# crore this evaluates to 1e-6.
+#   "absolute" - the paper's reward: the day's change in portfolio value.
+#   "excess"   - that day's return MINUS the equal-weight return of the
+#                same universe.
+#
+# DEVIATION FROM THE PAPER, and the reason for it: under the absolute
+# reward, measured on a trained agent, 83% of the variance in its daily
+# return is explained by the market. Only 16.6% comes from its own
+# allocation decisions. It is therefore graded almost entirely on beta
+# it would receive from any allocation whatsoever, and the signal that
+# actually depends on its choices is buried six times over.
+#
+# Subtracting the equal-weight return removes the common market move, so
+# essentially all of what remains is attributable to the decisions being
+# learned. It also sets the agent the right problem: the benchmark it
+# has to beat is 1/N, so 1/N is what it should be scored against.
+REWARD_MODE = "excess"
+
+# Absolute mode: the day's rupee change, scaled to order 1. Derived from
+# capital rather than hardcoded, so it holds if the capital changes. A
+# typical daily move is about 1% of the portfolio, so at ten crore this
+# evaluates to 1e-6. The paper uses 1e-4 against $1,000,000.
 REWARD_SCALING = 100.0 / settings.INITIAL_CAPITAL
+
+# Excess mode: the reward is the excess return expressed in percentage
+# points, so a day beating the benchmark by 40 basis points scores 0.4.
+# Measured daily excess-return standard deviation is about 0.39%, which
+# puts the reward in a range PPO handles comfortably without further
+# tuning.
+EXCESS_REWARD_SCALING = 100.0
 
 # ---------------------------------------------------------------------
 # Train and trade windows
 # ---------------------------------------------------------------------
-# Roughly a 60/40 split of the usable sample. Training runs from the
-# start of the feature table to the end of 2021; everything from 2022
-# onward is held back for evaluation.
+# The sample is split into two phases, each a train window followed by a
+# walk-forward trade window:
 #
-# The baselines must be re-scored over this same trade window before
-# they are compared against the agent. Scoring them over the full
-# sample while the agent only trades the tail would compare two
-# different market periods and say nothing about skill.
-TRAIN_END = "2021-12-31"
-TRADE_START = "2022-01-01"
+#   validate  train 2016-2018, trade 2019-2021
+#   test      train 2016-2021, trade 2022 onward
+#
+# Every design decision - reward, features, action scheme,
+# hyperparameters - is made by comparing runs on VALIDATE. The test
+# window is traded once, at the end, with whatever configuration
+# validation chose.
+#
+# The reason for keeping them apart: each time a test-period result is
+# looked at and something is changed in response, the test period leaks
+# into the design. After a dozen rounds of that, a good test score only
+# shows the configuration was fitted to 2022-2026, not that it works.
+# Runs made before this split existed (seed0-seed4) already traded the
+# test window, which is one more reason to stop consulting it now.
+#
+# The validation window covers the 2020 crash, so it also exercises the
+# turbulence gate - the test window contains no comparable event. The
+# cost is a shorter initial training window, about 740 sessions against
+# the test phase's 1,480; a configuration that only works with the
+# longer history would be flagged late, on test, which is acceptable.
+#
+# The baselines are always re-scored over the same trade window as the
+# agent, so either phase compares like with like.
+PHASES = {
+    "validate": {
+        "train_end": "2018-12-31",
+        "trade_start": "2019-01-01",
+        "trade_end": "2021-12-31",
+    },
+    "test": {
+        "train_end": "2021-12-31",
+        "trade_start": "2022-01-01",
+        "trade_end": None,  # to the end of the feature table
+    },
+}
+DEFAULT_PHASE = "validate"
 
 # The paper keeps training through the trading stage so the agent tracks
 # changing market dynamics, retraining every quarter. That is only sound
@@ -129,11 +179,21 @@ PPO_KWARGS = {
 
 # Timesteps for the first fit, then for each quarterly refit. Refits are
 # warm-started from the previous policy rather than trained from
-# scratch, which is what "continue training while trading" should mean,
-# and is far cheaper: eighteen quarters at the initial budget would be
-# most of two million steps.
-TIMESTEPS_INITIAL = 100_000
-TIMESTEPS_RETRAIN = 20_000
+# scratch, so learning accumulates instead of restarting each quarter.
+#
+# Sizing these needs the episode length in mind. The training window is
+# about 1,480 days, so one episode is ~1,479 steps and PPO's 2,048-step
+# rollout is barely more than one pass through it. An earlier setting of
+# 100k initial and 20k per refit gave the initial fit 48 policy updates
+# and each refit only NINE - far too few for a 211-dimensional
+# observation and a 30-dimensional continuous action space, where
+# standard benchmarks on much simpler problems use millions of steps.
+#
+# At the measured throughput of roughly 2,400 steps/sec these settings
+# total about 2.3M steps, or some 16 minutes, which comfortably exceeds
+# the reference implementation's 1.9M.
+TIMESTEPS_INITIAL = 500_000
+TIMESTEPS_RETRAIN = 100_000
 
 # Fixed so a run can be reproduced.
 SEED = 0
