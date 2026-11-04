@@ -380,7 +380,19 @@ def main(argv=None) -> int:
             "once, for the final configuration"
         ),
     )
+    parser.add_argument(
+        "--reward-mode",
+        choices=["excess", "absolute"],
+        default=None,
+        help="override rl_config.REWARD_MODE for this run",
+    )
     args = parser.parse_args(argv)
+
+    if args.reward_mode is not None:
+        # Set on the config module itself rather than passed down, so
+        # the environments and the manifest both see the value actually
+        # used - the manifest reads configuration from the module.
+        rl_config.REWARD_MODE = args.reward_mode
 
     initial_steps, refit_steps = args.timesteps, args.retrain_timesteps
     if args.smoke:
@@ -394,7 +406,9 @@ def main(argv=None) -> int:
         )
 
     tag = args.tag or ("smoke" if args.smoke else "ppo")
-    print(f"run '{tag}', seed {args.seed}\n")
+    print(
+        f"run '{tag}', seed {args.seed}, " f"reward {rl_config.REWARD_MODE}\n"
+    )
 
     df = load_features()
     started = time.time()
