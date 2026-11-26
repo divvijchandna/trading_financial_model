@@ -92,3 +92,33 @@ def test_overlay_length_is_checked(prices):
     schedule = {prices.index[0]: np.array([0.5, 0.5])}
     with pytest.raises(ValueError, match="cash flag"):
         run(prices, schedule, in_cash=[False, True])
+
+
+def test_detail_logs_every_trade_and_the_cash(prices):
+    schedule = {prices.index[0]: np.array([0.5, 0.5])}
+    mask = np.array([False, False, True, False, False, False])
+    book = backtest_schedule(
+        prices,
+        schedule,
+        initial_capital=1000.0,
+        cost_pct=COST,
+        in_cash=mask,
+        detail=True,
+    )
+
+    assert list(book.columns) == ["equity", "traded_value", "cash"]
+    pd.testing.assert_series_equal(
+        book["equity"], run(prices, schedule, in_cash=mask)
+    )
+    # Entry, exit and re-entry are the only trades.
+    assert (book["traded_value"] > 0).tolist() == [
+        True,
+        False,
+        True,
+        True,
+        False,
+        False,
+    ]
+    assert book["traded_value"].iloc[0] == pytest.approx(1000.0 * (1 - COST))
+    assert book["cash"].iloc[2] == pytest.approx(book["equity"].iloc[2])
+    assert book["cash"].drop(book.index[2]).eq(0.0).all()
