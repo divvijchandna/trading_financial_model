@@ -235,7 +235,20 @@ NORMALISE_OBSERVATIONS = True
 # overrules whatever action was chosen. Feeding it to the network
 # instead would be a different experiment - probably an interesting one,
 # but it would no longer isolate the effect of the risk control.
-TURBULENCE_GATE = True
+#
+# RESULT: switched off. Five seeds each on the validate phase: gate on
+# mean Sharpe 0.51 (se 0.06), gate off 0.95 (se 0.17) - a gap of 0.43
+# against a noise threshold of 0.35. Almost all of it is 2020. The gate
+# sold into the crash and, with turbulence staying high for months,
+# held the agent in cash through the rebound (2020 Sharpe -0.28 gated,
+# 0.99 ungated); 2019 and 2021 barely differ. The same gate applied to
+# the passive baselines cut their Sharpe too, so this is a property of
+# the rule, not of the agent. Part of the damage is whipsaw: the 129
+# flagged sessions form 69 separate halts, 48 of them a single day, and
+# every halt is a full exit and re-entry - over 2,000% annual turnover
+# for a gated baseline. The cost is drawdown: about -36% without the
+# gate against -17% with it, level with fully invested 1/N.
+TURBULENCE_GATE = False
 
 # Quantile of TRAINING-period turbulence used as the threshold, as in
 # the reference. Calibrating on the training window only matters: the
