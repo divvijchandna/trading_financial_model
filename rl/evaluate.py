@@ -68,7 +68,10 @@ def load_agent_curve(tag: str) -> pd.Series:
 
 
 def build_baselines(
-    prices: pd.DataFrame, window: pd.DatetimeIndex, in_cash=None
+    prices: pd.DataFrame,
+    window: pd.DatetimeIndex,
+    in_cash=None,
+    detail: bool = False,
 ) -> dict:
     """
     Score every passive baseline over the agent's exact window.
@@ -78,15 +81,17 @@ def build_baselines(
     :param window: (index) the dates the agent traded
     :param in_cash: (array) one bool per window date, True where the
         turbulence gate holds the portfolio in cash, or None for none
-    :return: (dict) strategy name -> equity series
+    :param detail: (bool) return each strategy's activity frame
+        (equity, traded_value, cash) instead of its equity alone
+    :return: (dict) strategy name -> equity series, or frame
     """
     traded = prices.loc[window]
     start = window[0]
 
     curves = {
-        "1/N buy-hold": equal_weight(traded, in_cash=in_cash),
+        "1/N buy-hold": equal_weight(traded, in_cash=in_cash, detail=detail),
         "1/N quarterly": equal_weight(
-            traded, rebalance=REBALANCE_FREQ, in_cash=in_cash
+            traded, rebalance=REBALANCE_FREQ, in_cash=in_cash, detail=detail
         ),
     }
 
@@ -96,7 +101,9 @@ def build_baselines(
     ):
         schedule = walk_forward_schedule(prices, solver, start=start)
         schedule = {d: w for d, w in schedule.items() if d >= start}
-        curves[label] = backtest_schedule(traded, schedule, in_cash=in_cash)
+        curves[label] = backtest_schedule(
+            traded, schedule, in_cash=in_cash, detail=detail
+        )
 
     return curves
 
