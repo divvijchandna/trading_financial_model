@@ -173,7 +173,10 @@ def trade(
     :param capital: (float) opening cash
     :param shares: (array) holdings carried in
     :param obs_rms: (RunningMeanStd) scaling statistics, frozen here
-    :return: (tuple) equity series, closing cash, closing holdings
+    :return: (tuple) equity series, closing cash, closing holdings,
+        days gated, and an activity frame on the equity's dates: rupees
+        traded in the step ending on each date, and cash held at its
+        close
     """
     env = StockTradingEnv(
         window,
@@ -193,6 +196,7 @@ def trade(
     # on termination, which would clear the book before it can be read.
     opening = env.asset_memory[0] if env.asset_memory else None
     values, last = [], None
+    traded, cash = [0.0], [capital]
 
     obs = vec.reset()
     if opening is None:
@@ -201,19 +205,27 @@ def trade(
     while True:
         action, _ = model.predict(obs, deterministic=True)
         obs, _, done, infos = vec.step(action)
+        previous = last["traded_value"] if last is not None else 0.0
         last = infos[0]
         values.append(last["portfolio_value"])
+        traded.append(last["traded_value"] - previous)
+        cash.append(last["balance"])
         if done[0]:
             break
 
     dates = window["date"].drop_duplicates().to_numpy()
     series = [opening] + values
-    curve = pd.Series(series, index=dates[: len(series)])
+    index = dates[: len(series)]
+    curve = pd.Series(series, index=index)
+    activity = pd.DataFrame(
+        {"traded_value": traded, "cash": cash}, index=index
+    )
     return (
         curve,
         last["balance"],
         np.asarray(last["shares"], dtype=float),
         last["gated_days"],
+        activity,
     )
 
 
@@ -231,7 +243,8 @@ def walk_forward(
     :param initial_steps: (int) timesteps for the first fit
     :param refit_steps: (int) timesteps for each quarterly refit
     :param phase: (str) which entry of rl_config.PHASES to run
-    :return: (tuple) equity series across the trade period, and the model
+    :return: (tuple) equity series across the trade period, the model,
+        run statistics, and the matching activity frame (see trade)
     """
     window = rl_config.PHASES[phase]
 
@@ -285,6 +298,7 @@ def walk_forward(
     capital = settings.INITIAL_CAPITAL
     shares = None
     curves = []
+    activities = []
     total_gated = 0
 
     for i, (start, end) in enumerate(chunks, start=1):
@@ -297,10 +311,11 @@ def walk_forward(
         window = prepare_window(
             trade_df[(trade_df["date"] >= start) & (trade_df["date"] <= end)]
         )
-        curve, capital, shares, gated = trade(
+        curve, capital, shares, gated, activity = trade(
             model, window, capital, shares, obs_rms, threshold
         )
         curves.append(curve)
+        activities.append(activity)
         total_gated += gated
 
         note = f"  halted {gated:2d}d" if gated else ""
@@ -312,6 +327,8 @@ def walk_forward(
 
     equity = pd.concat(curves)
     equity = equity[~equity.index.duplicated(keep="first")]
+    activity = pd.concat(activities)
+    activity = activity[~activity.index.duplicated(keep="first")]
     print(
         f"\nturbulence halted trading on {total_gated} of "
         f"{len(trade_dates)} sessions "
@@ -328,7 +345,7 @@ def walk_forward(
         "trade_sessions": len(trade_dates),
         "chunks": len(chunks),
     }
-    return equity, model, stats
+    return equity, model, stats, activity
 
 
 def main(argv=None) -> int:
@@ -417,7 +434,7 @@ def main(argv=None) -> int:
 
     df = load_features()
     started = time.time()
-    equity, model, stats = walk_forward(
+    equity, model, stats, activity = walk_forward(
         df, initial_steps, refit_steps, seed=args.seed, phase=args.phase
     )
     duration = time.time() - started
@@ -429,7 +446,10 @@ def main(argv=None) -> int:
     curve_path = os.path.join(rl_config.RESULTS_DIR, f"{tag}_equity.csv")
 
     model.save(model_path)
-    equity.to_csv(curve_path, header=["portfolio_value"])
+    # Value first: readers take the first column as the equity curve.
+    # Turnover and cash ride along for the comparison.
+    book = pd.concat([equity.rename("portfolio_value"), activity], axis=1)
+    book.to_csv(curve_path)
 
     # Record what produced this result while it is still to hand. A
     # number without its configuration is not a finding, and after a few
