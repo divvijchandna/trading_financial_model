@@ -194,6 +194,7 @@ class StockTradingEnv(gym.Env):
         self.balance = self.initial_capital
         self.shares = self.opening_shares.copy()
         self.cost_paid = 0.0
+        self.traded_value = 0.0
         self.trades = 0
         self.asset_memory = []
         self.action_memory = []
@@ -253,6 +254,7 @@ class StockTradingEnv(gym.Env):
         self.shares[index] -= qty
         self.balance += proceeds - fee
         self.cost_paid += fee
+        self.traded_value += proceeds
         self.trades += 1
 
     def _buy(self, index: int, value: float) -> None:
@@ -286,6 +288,7 @@ class StockTradingEnv(gym.Env):
         self.shares[index] += qty
         self.balance -= outlay + fee
         self.cost_paid += fee
+        self.traded_value += outlay
         self.trades += 1
 
     # -----------------------------------------------------------------
@@ -304,6 +307,7 @@ class StockTradingEnv(gym.Env):
         self.balance = self.initial_capital
         self.shares = self.opening_shares.copy()
         self.cost_paid = 0.0
+        self.traded_value = 0.0
         self.trades = 0
         self.gated_days = 0
         self.asset_memory = [self._portfolio_value()]
@@ -385,6 +389,9 @@ class StockTradingEnv(gym.Env):
             "balance": self.balance,
             "shares": self.shares.copy(),
             "cost_paid": self.cost_paid,
+            # Cumulative rupee value bought plus sold, so a caller can
+            # recover turnover however the episode is sliced.
+            "traded_value": self.traded_value,
             "trades": self.trades,
         }
         return self._observation(), float(reward), terminated, False, info
