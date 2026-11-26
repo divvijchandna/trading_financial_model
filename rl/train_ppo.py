@@ -40,17 +40,14 @@ import settings
 from data_pipeline.modules.preprocessor import TURBULENCE, load_features
 from rl import config as rl_config
 from rl import manifest
-from rl.env import StockTradingEnv, prepare_window
+from rl.env import StockTradingEnv, calibrate_turbulence, prepare_window
 
 
 def turbulence_threshold(train_df: pd.DataFrame) -> float:
     """
     Calibrate the trading-halt threshold from the training period.
 
-    Taken as a quantile of turbulence over the training window only.
-    Using the whole sample would set the threshold partly according to
-    how turbulent the evaluation period turned out to be, which is
-    information the agent could not have had.
+    See rl.env.calibrate_turbulence for how it is taken.
 
     :param train_df: (df) feature rows for the training window
     :return: (float) turbulence level above which trading halts, or None
@@ -59,8 +56,7 @@ def turbulence_threshold(train_df: pd.DataFrame) -> float:
     if not rl_config.TURBULENCE_GATE:
         return None
 
-    per_date = train_df.drop_duplicates("date")[TURBULENCE].dropna()
-    return float(per_date.quantile(rl_config.TURBULENCE_QUANTILE))
+    return calibrate_turbulence(train_df)
 
 
 def make_vec_env(window: pd.DataFrame, capital: float, shares=None):
@@ -386,6 +382,12 @@ def main(argv=None) -> int:
         default=None,
         help="override rl_config.REWARD_MODE for this run",
     )
+    parser.add_argument(
+        "--turbulence-gate",
+        choices=["on", "off"],
+        default=None,
+        help="override rl_config.TURBULENCE_GATE for this run",
+    )
     args = parser.parse_args(argv)
 
     if args.reward_mode is not None:
@@ -393,6 +395,8 @@ def main(argv=None) -> int:
         # the environments and the manifest both see the value actually
         # used - the manifest reads configuration from the module.
         rl_config.REWARD_MODE = args.reward_mode
+    if args.turbulence_gate is not None:
+        rl_config.TURBULENCE_GATE = args.turbulence_gate == "on"
 
     initial_steps, refit_steps = args.timesteps, args.retrain_timesteps
     if args.smoke:
@@ -407,7 +411,8 @@ def main(argv=None) -> int:
 
     tag = args.tag or ("smoke" if args.smoke else "ppo")
     print(
-        f"run '{tag}', seed {args.seed}, " f"reward {rl_config.REWARD_MODE}\n"
+        f"run '{tag}', seed {args.seed}, reward {rl_config.REWARD_MODE}, "
+        f"gate {'on' if rl_config.TURBULENCE_GATE else 'off'}\n"
     )
 
     df = load_features()

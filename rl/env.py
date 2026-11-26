@@ -48,6 +48,29 @@ def prepare_window(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+def calibrate_turbulence(
+    train_df: pd.DataFrame, quantile: float = rl_config.TURBULENCE_QUANTILE
+) -> float:
+    """
+    Turbulence level above which the gate halts trading.
+
+    Taken as a quantile of turbulence over the training window only.
+    Using the whole sample would set the threshold partly according to
+    how turbulent the evaluation period turned out to be, which is
+    information the agent could not have had.
+
+    Lives here rather than in the training loop so the evaluator can
+    apply the identical gate to the passive baselines without importing
+    Stable-Baselines3.
+
+    :param train_df: (df) feature rows for the training window
+    :param quantile: (float) quantile of training turbulence to use
+    :return: (float) the threshold
+    """
+    per_date = train_df.drop_duplicates("date")[TURBULENCE].dropna()
+    return float(per_date.quantile(quantile))
+
+
 class StockTradingEnv(gym.Env):
     """
     A multi-stock trading environment over a fixed universe.

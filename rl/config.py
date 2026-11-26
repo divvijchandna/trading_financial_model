@@ -97,7 +97,15 @@ ALLOW_FRACTIONAL_SHARES = True
 # essentially all of what remains is attributable to the decisions being
 # learned. It also sets the agent the right problem: the benchmark it
 # has to beat is 1/N, so 1/N is what it should be scored against.
-REWARD_MODE = "excess"
+#
+# RESULT: tested and rejected. Five seeds each on the validate phase,
+# gate on: absolute mean Sharpe 0.514 (se 0.060), excess 0.166 (se
+# 0.048) - a gap more than twice the noise threshold. The likely reason
+# is that an agent holding mostly cash in a handful of names cannot
+# control its excess return well enough for the signal to be
+# learnable. Absolute is the default again; excess stays available via
+# --reward-mode for a retest once the action is a tilt around 1/N.
+REWARD_MODE = "absolute"
 
 # Absolute mode: the day's rupee change, scaled to order 1. Derived from
 # capital rather than hardcoded, so it holds if the capital changes. A

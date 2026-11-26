@@ -75,6 +75,7 @@ def backtest_schedule(
     schedule: dict,
     initial_capital: float = settings.INITIAL_CAPITAL,
     cost_pct: float = settings.TRANSACTION_COST_PCT,
+    in_cash=None,
 ) -> pd.Series:
     """
     Track a portfolio whose target weights change over time.
@@ -84,12 +85,23 @@ def backtest_schedule(
     The agent is not held to that standard either, so the comparison
     stays even.
 
+    An optional cash overlay applies the agent's turbulence gate to a
+    passive strategy, so the gate's effect can be separated from the
+    agent's. On a flagged day the whole book is sold at that day's close
+    and held as cash; on the first calm day after, it is bought back at
+    the strategy's current target weights. A rebalance falling on a
+    flagged day is deferred to that re-entry. Buy-and-hold therefore
+    re-enters at its original weights, not the drifted ones it exited
+    with - the overlay is a halt-and-restart, as it is for the agent.
+
     :param prices: (df) pandas dataframe, dates x tickers close prices
     :param schedule: (dict) date -> target weight array. Must include the
         first date in prices; on every other listed date the portfolio is
         traded back to the weights given there.
     :param initial_capital: (float) starting capital
     :param cost_pct: (float) fraction charged on each trade's value
+    :param in_cash: (array) one bool per date, True where the portfolio
+        must be out of the market, or None for no overlay
     :return: (series) portfolio value indexed by date
     """
     dates = prices.index
@@ -98,6 +110,15 @@ def backtest_schedule(
 
     if dates[0] not in schedule:
         raise ValueError("Schedule must define weights for the first date.")
+
+    if in_cash is None:
+        in_cash = np.zeros(len(dates), dtype=bool)
+    in_cash = np.asarray(in_cash, dtype=bool)
+    if in_cash.shape != (len(dates),):
+        raise ValueError(
+            f"Expected one cash flag per date ({len(dates)}), "
+            f"got {in_cash.shape[0]}."
+        )
 
     for when, weights in schedule.items():
         w = np.asarray(weights, dtype=float)
@@ -109,23 +130,41 @@ def backtest_schedule(
         if not np.isclose(total, 1.0):
             raise ValueError(f"Weights at {when} sum to {total:.6f}, not 1.")
 
-    # Entry is a trade like any other, so it pays the same cost.
-    capital = initial_capital * (1.0 - cost_pct)
-    shares = capital * np.asarray(schedule[dates[0]], dtype=float) / px[0]
+    target = np.asarray(schedule[dates[0]], dtype=float)
+    shares = np.zeros(n_tickers)
+    cash = initial_capital
+    invested = False
+
+    if not in_cash[0]:
+        # Entry is a trade like any other, so it pays the same cost.
+        capital = initial_capital * (1.0 - cost_pct)
+        shares = capital * target / px[0]
+        cash = 0.0
+        invested = True
 
     equity = np.empty(len(dates))
-    equity[0] = shares @ px[0]
+    equity[0] = cash + shares @ px[0]
 
     for t in range(1, len(dates)):
-        value = shares @ px[t]
+        value = cash + shares @ px[t]
 
-        target = schedule.get(dates[t])
-        if target is not None:
-            w = np.asarray(target, dtype=float)
-            target_shares = value * w / px[t]
+        scheduled = schedule.get(dates[t])
+        if scheduled is not None:
+            target = np.asarray(scheduled, dtype=float)
+
+        if in_cash[t]:
+            if invested:
+                value -= (shares @ px[t]) * cost_pct
+                shares = np.zeros(n_tickers)
+                cash = value
+                invested = False
+        elif scheduled is not None or not invested:
+            target_shares = value * target / px[t]
             turnover = np.abs(target_shares - shares) @ px[t]
             value -= turnover * cost_pct
-            shares = value * w / px[t]
+            shares = value * target / px[t]
+            cash = 0.0
+            invested = True
 
         equity[t] = value
 
@@ -138,6 +177,7 @@ def backtest_weights(
     initial_capital: float = settings.INITIAL_CAPITAL,
     cost_pct: float = settings.TRANSACTION_COST_PCT,
     rebalance: str = None,
+    in_cash=None,
 ) -> pd.Series:
     """
     Track a portfolio held at one fixed set of target weights.
@@ -148,6 +188,7 @@ def backtest_weights(
     :param cost_pct: (float) fraction charged on each trade's value
     :param rebalance: (str) pandas offset alias such as "QE" to reset to
         target weights on that cadence, or None to buy and hold
+    :param in_cash: (array) cash overlay, as for backtest_schedule
     :return: (series) portfolio value indexed by date
     """
     schedule = {prices.index[0]: weights}
@@ -155,7 +196,9 @@ def backtest_weights(
         for when in rebalance_dates(prices.index, rebalance):
             schedule[when] = weights
 
-    return backtest_schedule(prices, schedule, initial_capital, cost_pct)
+    return backtest_schedule(
+        prices, schedule, initial_capital, cost_pct, in_cash=in_cash
+    )
 
 
 def performance_metrics(equity: pd.Series, initial: float = None) -> dict:
@@ -201,16 +244,21 @@ def performance_metrics(equity: pd.Series, initial: float = None) -> dict:
     }
 
 
-def equal_weight(prices: pd.DataFrame, rebalance: str = None) -> pd.Series:
+def equal_weight(
+    prices: pd.DataFrame, rebalance: str = None, in_cash=None
+) -> pd.Series:
     """
     Equal-weight (1/N) portfolio over every ticker in the price matrix.
 
     :param prices: (df) pandas dataframe, dates x tickers close prices
     :param rebalance: (str) offset alias, or None to buy and hold
+    :param in_cash: (array) cash overlay, as for backtest_schedule
     :return: (series) portfolio value indexed by date
     """
     n = prices.shape[1]
-    return backtest_weights(prices, np.full(n, 1.0 / n), rebalance=rebalance)
+    return backtest_weights(
+        prices, np.full(n, 1.0 / n), rebalance=rebalance, in_cash=in_cash
+    )
 
 
 def format_metrics(results: dict) -> str:
