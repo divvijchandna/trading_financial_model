@@ -7,7 +7,12 @@ import pandas as pd
 import pytest
 
 import settings
-from rl.compare import bootstrap_sharpe_diff, volatility_matched, yearly
+from rl.compare import (
+    bootstrap_sharpe_diff,
+    combine,
+    volatility_matched,
+    yearly,
+)
 
 
 @pytest.fixture
@@ -61,3 +66,30 @@ def test_years_chain_from_the_prior_close(curve):
     # which only holds if no day falls between two years.
     growth = np.prod(1.0 + table["cumulative_return"].to_numpy())
     assert growth == pytest.approx(curve.iloc[-1] / settings.INITIAL_CAPITAL)
+
+
+def test_combined_book_is_the_mean_of_the_seeds(curve):
+    other = curve * 1.1
+    log = pd.DataFrame(
+        {"traded_value": 10.0, "cash": 5.0, "portfolio_value": 1.0},
+        index=curve.index,
+    )
+    arm = {
+        "curves": {"a": curve, "b": other},
+        "activity": {"a": log, "b": log * 3},
+    }
+    equity, activity = combine(arm)
+    pd.testing.assert_series_equal(
+        equity, ((curve + other) / 2).rename("equity")
+    )
+    assert activity["traded_value"].eq(20.0).all()
+    assert activity["cash"].eq(10.0).all()
+
+
+def test_combined_book_has_no_log_if_any_seed_lacks_one(curve):
+    log = pd.DataFrame({"traded_value": 1.0, "cash": 1.0}, index=curve.index)
+    arm = {
+        "curves": {"a": curve, "b": curve},
+        "activity": {"a": log, "b": None},
+    }
+    assert combine(arm)[1] is None
