@@ -71,6 +71,10 @@ COLOURS = {
     "1/N vol-matched": "#eda100",
     "PPO, gate off": "#e87ba4",
 }
+# Slots 6-8, handed to the other configurations drawn in a report, in
+# order of their names, so a configuration keeps one colour throughout
+# that report.
+FREE_COLOURS = ["#008300", "#6250d6", "#e34948"]
 SURFACE = "#fcfcfb"
 INK = "#0b0b0b"
 INK_SECONDARY = "#52514e"
@@ -90,7 +94,26 @@ SIGNIFICANCE = 0.05
 # ---------------------------------------------------------------------
 # Loading
 # ---------------------------------------------------------------------
-def load_arms(phase: str, reward: str) -> dict:
+def arm_label(gate, action, k, reward, risk, features) -> str:
+    """
+    Name a PPO configuration by how it departs from the original.
+
+    The control - gate off, trades, absolute reward, basic features -
+    reads "PPO, gate off"; each change adds its own tag.
+    """
+    parts = [f"gate {'on' if gate else 'off'}"]
+    if action == "tilt":
+        parts.append(f"tilt k={k:g}")
+    if reward == "risk":
+        parts.append(f"risk λ={risk:g}")
+    elif reward == "excess":
+        parts.append("excess reward")
+    if features == "relative":
+        parts.append("relative features")
+    return "PPO, " + ", ".join(parts)
+
+
+def load_arms(phase: str, rewards=None, prefixes=None) -> dict:
     """
     Group the phase's finished runs into PPO configurations.
 
@@ -98,7 +121,9 @@ def load_arms(phase: str, reward: str) -> dict:
     still writing to the index cannot be disturbed.
 
     :param phase: (str) validate or test
-    :param reward: (str) reward mode to include, or None for all
+    :param rewards: (list) reward modes to include, or None for all
+    :param prefixes: (list) include only runs whose tag starts with one
+        of these, or None for all
     :return: (dict) arm label -> {"config_id", "curves": {tag: series},
         "activity": {tag: frame of traded_value and cash, or None for
         runs logged before turnover was recorded}}
@@ -112,8 +137,10 @@ def load_arms(phase: str, reward: str) -> dict:
             continue
         if manifest.phase_of(run) != phase:
             continue
+        if prefixes and not run["tag"].startswith(tuple(prefixes)):
+            continue
         mode = manifest.reward_mode_of(run)
-        if reward is not None and mode != reward:
+        if rewards is not None and mode not in rewards:
             continue
 
         curve_path = os.path.join(
@@ -124,19 +151,28 @@ def load_arms(phase: str, reward: str) -> dict:
         book = pd.read_csv(curve_path, index_col=0, parse_dates=True)
 
         cid = manifest.config_id(run)
-        gate = run.get("rl_config", {}).get("TURBULENCE_GATE", True)
-        group = groups.setdefault(
-            cid, {"gate": gate, "reward": mode, "curves": {}, "activity": {}}
-        )
+        rl = run.get("rl_config", {})
+        if cid not in groups:
+            groups[cid] = {
+                "label": arm_label(
+                    rl.get("TURBULENCE_GATE", True),
+                    manifest.action_mode_of(run),
+                    rl.get("TILT_STRENGTH"),
+                    mode,
+                    rl.get("RISK_AVERSION"),
+                    rl.get("FEATURE_SET", "basic"),
+                ),
+                "curves": {},
+                "activity": {},
+            }
+        group = groups[cid]
         group["curves"][run["tag"]] = book.iloc[:, 0]
         logged = {"traded_value", "cash"} <= set(book.columns)
         group["activity"][run["tag"]] = book if logged else None
 
     labels = {}
     for cid, group in groups.items():
-        label = f"PPO, gate {'on' if group['gate'] else 'off'}"
-        if reward is None:
-            label += f", {group['reward']}"
+        label = group["label"]
         if label in labels:
             # Two configurations differing in something else, such as
             # the timestep budget: keep them apart by their id.
@@ -147,6 +183,29 @@ def load_arms(phase: str, reward: str) -> dict:
             "activity": group["activity"],
         }
     return labels
+
+
+def choose_plotted(arms: dict, limit: int = 4) -> list:
+    """
+    The PPO configurations drawn in the line and bar figures.
+
+    With more than `limit` configurations the figures become unreadable,
+    so they show the ones with fixed colours (the original gate on/off
+    agents) plus the highest mean Sharpe among the rest. Every
+    configuration still appears in the tables and the seed figure.
+
+    :return: (list) arm labels, in their original order
+    """
+    if len(arms) <= limit:
+        return list(arms)
+    fixed = [label for label in arms if label in COLOURS]
+    others = sorted(
+        (label for label in arms if label not in COLOURS),
+        key=lambda label: -pooled(arms[label]["curves"])["sharpe_ratio"],
+    )
+    room = max(limit - len(fixed), 0)
+    keep = set(fixed) | set(others[: min(room, len(FREE_COLOURS))])
+    return [label for label in arms if label in keep]
 
 
 # ---------------------------------------------------------------------
@@ -245,6 +304,30 @@ def pooled(curves: dict) -> dict:
     return out
 
 
+def combine(arm: dict) -> tuple:
+    """
+    One book made of all of an arm's seeds, capital split equally.
+
+    Each trained agent runs its own account on a 1/n share of the
+    capital, so the combined equity is the mean of their curves. Costs
+    are already inside each curve. Trades are not netted between the
+    agents as they would be inside a single account, so the combined
+    turnover is an upper bound.
+
+    :param arm: (dict) as load_arms returns
+    :return: (tuple) combined equity series, and its activity frame or
+        None if any seed predates turnover logging
+    """
+    equity = pd.DataFrame(arm["curves"]).mean(axis=1).rename("equity")
+    logs = list(arm["activity"].values())
+    activity = None
+    if all(log is not None for log in logs):
+        activity = sum(log[["traded_value", "cash"]] for log in logs) / len(
+            logs
+        )
+    return equity, activity
+
+
 def yearly(curve: pd.Series) -> pd.DataFrame:
     """
     The five metrics within each calendar year.
@@ -330,11 +413,36 @@ def fmt_or_na(x):
     return "n/a" if np.isnan(x) else fmt_pct(x)
 
 
-def main_table(arms: dict, baselines: dict, activity: dict) -> pd.DataFrame:
+def single_row(name: str, curve: pd.Series, activity, seeds="") -> dict:
+    """A table row for one equity curve."""
+    m = metrics(curve)
+    trading = activity_stats(curve, activity)
+    return {
+        "strategy": name,
+        "seeds": seeds,
+        "Sharpe": f"{m['sharpe_ratio']:.2f}",
+        "Sharpe range": "",
+        "CAGR": fmt_pct(m["annual_return"]),
+        "volatility": fmt_pct(m["annual_volatility"]),
+        "max drawdown": fmt_pct(m["max_drawdown"]),
+        "cumulative": fmt_pct(m["cumulative_return"]),
+        "turnover/yr": fmt_or_na(trading["turnover"]),
+        "avg cash": fmt_or_na(trading["cash_share"]),
+    }
+
+
+def main_table(
+    arms: dict, baselines: dict, activity: dict, combined: dict
+) -> pd.DataFrame:
     """
     One row per strategy, PPO arms pooled over seeds.
 
+    Each arm's seeds appear twice: as separate agents, mean ± standard
+    error, which shows how much one training run owes to luck; and as
+    one combined book, which is what would actually be run.
+
     :param activity: (dict) baseline name -> traded_value and cash frame
+    :param combined: (dict) arm label -> (equity, activity) from combine
     """
     rows = []
     for label, arm in arms.items():
@@ -367,28 +475,21 @@ def main_table(arms: dict, baselines: dict, activity: dict) -> pd.DataFrame:
                 "avg cash": fmt_or_na(trading["cash_share"]),
             }
         )
+        if label in combined:
+            equity, log = combined[label]
+            rows.append(single_row(f"{label}, combined", equity, log, "all"))
     for name, curve in baselines.items():
-        m = metrics(curve)
-        trading = activity_stats(curve, activity.get(name))
-        rows.append(
-            {
-                "strategy": name,
-                "seeds": "",
-                "Sharpe": f"{m['sharpe_ratio']:.2f}",
-                "Sharpe range": "",
-                "CAGR": fmt_pct(m["annual_return"]),
-                "volatility": fmt_pct(m["annual_volatility"]),
-                "max drawdown": fmt_pct(m["max_drawdown"]),
-                "cumulative": fmt_pct(m["cumulative_return"]),
-                "turnover/yr": fmt_or_na(trading["turnover"]),
-                "avg cash": fmt_or_na(trading["cash_share"]),
-            }
-        )
+        rows.append(single_row(name, curve, activity.get(name)))
     return pd.DataFrame(rows)
 
 
-def year_tables(arms: dict, baselines: dict) -> tuple:
-    """Per-year Sharpe and max drawdown, PPO arms averaged over seeds."""
+def year_tables(arms: dict, baselines: dict, combined: dict) -> tuple:
+    """
+    Per-year Sharpe and max drawdown.
+
+    PPO arms are averaged over seeds, and each combined book follows
+    its arm.
+    """
     sharpe, drawdown, sessions = {}, {}, None
     for label, arm in arms.items():
         per_seed = [yearly(c) for c in arm["curves"].values()]
@@ -396,6 +497,10 @@ def year_tables(arms: dict, baselines: dict) -> tuple:
         sharpe[label] = mean["sharpe_ratio"]
         drawdown[label] = mean["max_drawdown"]
         sessions = per_seed[0]["sessions"]
+        if label in combined:
+            y = yearly(combined[label][0])
+            sharpe[f"{label}, combined"] = y["sharpe_ratio"]
+            drawdown[f"{label}, combined"] = y["max_drawdown"]
     for name in core(baselines) + [
         f"{n} +gate" for n in ("1/N buy-hold", "min-variance")
     ]:
@@ -417,14 +522,16 @@ def year_tables(arms: dict, baselines: dict) -> tuple:
     )
 
 
-def significance_table(arms: dict, baselines: dict) -> pd.DataFrame:
+def significance_table(
+    arms: dict, baselines: dict, combined: dict
+) -> pd.DataFrame:
     """
     Bootstrap tests of the Sharpe differences that matter.
 
     Each PPO seed is tested separately against each core baseline, and
-    the result summarised as how many seeds differ significantly - a
-    seed-averaged curve would be a different strategy, an ensemble of
-    five agents, and not the one being evaluated.
+    the result summarised as how many seeds differ significantly. The
+    combined book is one strategy, so it gets one test per baseline,
+    like the baselines themselves.
     """
     rows = []
     for label, arm in arms.items():
@@ -444,6 +551,19 @@ def significance_table(arms: dict, baselines: dict) -> pd.DataFrame:
                     "significant": f"{hits}/{len(ps)} seeds",
                 }
             )
+        if label in combined:
+            for name in ("1/N buy-hold", "min-variance"):
+                t = bootstrap_sharpe_diff(combined[label][0], baselines[name])
+                rows.append(
+                    {
+                        "comparison": f"{label}, combined vs {name}",
+                        "Sharpe diff": f"{t['diff']:+.2f}",
+                        "p (per seed)": f"{t['p']:.2f}",
+                        "significant": (
+                            "yes" if t["p"] < SIGNIFICANCE else "no"
+                        ),
+                    }
+                )
 
     for a, b in (("min-variance", "1/N buy-hold"),):
         t = bootstrap_sharpe_diff(baselines[a], baselines[b])
@@ -540,15 +660,13 @@ def plot_equity(arms, baselines, path, title):
             )
             * 100.0
         )
-        dd = pd.DataFrame(
-            {
-                t: (c / c.cummax() - 1.0) * 100.0
-                for t, c in arm["curves"].items()
-            }
-        )
+        # The mean of the seeds' curves is the combined book, so the
+        # drawdown drawn is that book's, not an average of drawdowns.
+        book = combine(arm)[0]
+        dd = (book / book.cummax() - 1.0) * 100.0
         c = colour(label)
         n = growth.shape[1]
-        name = f"{label} (mean of {n})" if n > 1 else label
+        name = f"{label}, {n} seeds combined" if n > 1 else label
         top.fill_between(
             growth.index,
             growth.min(axis=1),
@@ -564,7 +682,7 @@ def plot_equity(arms, baselines, path, title):
             linewidth=1.6,
             label=name,
         )
-        bottom.plot(dd.index, dd.mean(axis=1), color=c, linewidth=1.6)
+        bottom.plot(dd.index, dd, color=c, linewidth=1.6)
         ends.append((growth.mean(axis=1).iloc[-1], label, c))
 
     for name in core(baselines):
@@ -600,7 +718,9 @@ def plot_equity(arms, baselines, path, title):
 
 def plot_years(sharpe: pd.DataFrame, path, title):
     """Grouped bars of Sharpe per year, core strategies only."""
-    names = [c for c in sharpe.columns if "+gate" not in c]
+    names = [
+        c for c in sharpe.columns if "+gate" not in c and "combined" not in c
+    ]
     fig, ax = plt.subplots(figsize=(12, 5), facecolor=SURFACE)
     n = len(names)
     width = 0.8 / n
@@ -636,8 +756,10 @@ def plot_years(sharpe: pd.DataFrame, path, title):
 
 def plot_seeds(arms, baselines, path, title):
     """Each seed's Sharpe as a dot, baselines as reference lines."""
-    fig, ax = plt.subplots(figsize=(9, 5), facecolor=SURFACE)
     labels = list(arms)
+    fig, ax = plt.subplots(
+        figsize=(max(9, 1.6 * len(labels) + 3), 5.5), facecolor=SURFACE
+    )
 
     for i, label in enumerate(labels):
         values = [
@@ -667,6 +789,30 @@ def plot_seeds(arms, baselines, path, title):
             fontsize=9,
             color=INK,
         )
+        if len(values) > 1:
+            together = metrics(combine(arms[label])[0])["sharpe_ratio"]
+            ax.scatter(
+                [i - 0.3],
+                [together],
+                s=90,
+                marker="D",
+                color=colour(label),
+                edgecolor=INK,
+                linewidth=1.2,
+                zorder=4,
+            )
+            if len(labels) > 4:
+                continue  # the diamond alone; labels would collide
+            ax.annotate(
+                f"combined {together:.2f}",
+                xy=(i - 0.3, together),
+                xytext=(-8, 0),
+                textcoords="offset points",
+                ha="right",
+                va="center",
+                fontsize=9,
+                color=INK,
+            )
 
     ends = []
     for name in core(baselines):
@@ -681,8 +827,11 @@ def plot_seeds(arms, baselines, path, title):
         ends.append((value, f"{name} {value:.2f}", colour(name)))
 
     style(ax)
-    ax.set_xlim(-0.6, len(labels) - 0.4)
-    ax.set_xticks(range(len(labels)), labels)
+    ax.set_xlim(-1.1, len(labels) - 0.4)
+    ax.set_xticks(
+        range(len(labels)),
+        [label.replace("PPO, ", "").replace(", ", "\n") for label in labels],
+    )
     ax.set_ylabel("Sharpe ratio")
     ax.set_title(title, loc="left", color=INK, fontsize=12)
     span = ax.get_ylim()[1] - ax.get_ylim()[0]
@@ -706,14 +855,27 @@ def main(argv=None) -> int:
     )
     parser.add_argument(
         "--reward",
-        choices=["absolute", "excess", "all"],
-        default=rl_config.REWARD_MODE,
-        help="which reward's runs to include (default: the configured one)",
+        nargs="+",
+        choices=["absolute", "excess", "risk", "all"],
+        default=None,
+        help=(
+            "reward modes to include (default: the configured one, or "
+            "every mode when --tags is given)"
+        ),
+    )
+    parser.add_argument(
+        "--tags",
+        nargs="+",
+        default=None,
+        help="include only runs whose tag starts with one of these",
     )
     args = parser.parse_args(argv)
-    reward = None if args.reward == "all" else args.reward
+    if args.reward is None:
+        rewards = None if args.tags else [rl_config.REWARD_MODE]
+    else:
+        rewards = None if "all" in args.reward else args.reward
 
-    arms = load_arms(args.phase, reward)
+    arms = load_arms(args.phase, rewards, args.tags)
     if not arms:
         raise SystemExit(f"No finished runs for phase '{args.phase}'.")
 
@@ -768,9 +930,14 @@ def main(argv=None) -> int:
             f"leverage, so it has no vol-matched baseline."
         )
 
-    table = main_table(arms, baselines, activity)
-    sharpe_years, dd_years = year_tables(arms, baselines)
-    tests = significance_table(arms, baselines)
+    combined = {
+        label: combine(arm)
+        for label, arm in arms.items()
+        if len(arm["curves"]) > 1
+    }
+    table = main_table(arms, baselines, activity, combined)
+    sharpe_years, dd_years = year_tables(arms, baselines, combined)
+    tests = significance_table(arms, baselines, combined)
 
     header = (
         f"phase {args.phase}: {window[0].date()} -> {window[-1].date()} "
@@ -778,6 +945,9 @@ def main(argv=None) -> int:
     )
     notes = [
         "PPO rows: mean over seeds, Sharpe ± standard error.",
+        "combined: every seed of an arm run at once, capital split "
+        "equally; one strategy, so no ±. Its turnover is an upper bound, "
+        "as trades between the agents are not netted.",
         f"+gate: in cash on the {int(flagged.sum())} sessions turbulence "
         f"exceeded {threshold:.1f}, the agent's own threshold.",
         *match_notes,
@@ -818,17 +988,26 @@ def main(argv=None) -> int:
     with open(f"{stem}.md", "w") as handle:
         handle.write(report + "\n")
 
+    plotted = choose_plotted(arms)
+    for slot, label in enumerate(
+        sorted(label for label in plotted if label not in COLOURS)
+    ):
+        COLOURS[label] = FREE_COLOURS[slot]
+    subset = "" if len(plotted) == len(arms) else ", leading configurations"
+
     span = f"{window[0].year}-{window[-1].year}"
     plot_equity(
-        arms,
+        {label: arms[label] for label in plotted},
         baselines,
         f"{stem}_equity.png",
-        f"Growth and drawdown, {args.phase} {span}",
+        f"Growth and drawdown, {args.phase} {span}{subset}",
     )
     plot_years(
-        sharpe_years,
+        sharpe_years[
+            plotted + [c for c in sharpe_years.columns if c not in arms]
+        ],
         f"{stem}_years.png",
-        f"Sharpe ratio by year, {args.phase}",
+        f"Sharpe ratio by year, {args.phase}{subset}",
     )
     plot_seeds(
         arms,
