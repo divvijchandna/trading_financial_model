@@ -30,6 +30,7 @@ from gymnasium import spaces
 import settings
 from data_pipeline.modules.preprocessor import INDICATORS, TURBULENCE
 from rl import config as rl_config
+from rl.features import RELATIVE_FEATURES
 
 
 def prepare_window(df: pd.DataFrame) -> pd.DataFrame:
@@ -75,9 +76,11 @@ class StockTradingEnv(gym.Env):
     """
     A multi-stock trading environment over a fixed universe.
 
-    One step is one trading day. Actions arrive in [-1, 1] per stock:
-    negative sells, positive buys, and the magnitude is the fraction of
-    the per-trade cap to commit. Sells execute before buys so that
+    One step is one trading day. Actions arrive in [-1, 1] per stock.
+    Under the "trade" scheme negative sells, positive buys, and the
+    magnitude is the fraction of the per-trade cap to commit. Under
+    "tilt" each action sets the stock's target weight around 1/N (see
+    rl/config.py). Either way, sells execute before buys so that
     proceeds are available to fund purchases within the same step.
     """
 
@@ -92,6 +95,8 @@ class StockTradingEnv(gym.Env):
         opening_shares=None,
         turbulence_threshold: float = None,
         reward_mode: str = None,
+        action_mode: str = None,
+        feature_set: str = None,
     ):
         """
         :param df: (df) feature table covering this episode's window,
@@ -108,6 +113,15 @@ class StockTradingEnv(gym.Env):
         :param turbulence_threshold: (float) reading above which trading
             halts, or None to disable the gate. Must be calibrated on
             training data only.
+        :param reward_mode: (str) "absolute" or "excess", defaulting to
+            rl_config.REWARD_MODE
+        :param action_mode: (str) "trade" or "tilt", defaulting to
+            rl_config.ACTION_MODE. Under "tilt" an episode that starts
+            flat opens fully invested at 1/N; one carrying holdings in
+            keeps them.
+        :param feature_set: (str) "basic" or "relative", defaulting to
+            rl_config.FEATURE_SET. "relative" needs the columns added by
+            rl.features.add_relative_features.
         """
         super().__init__()
 
@@ -120,18 +134,27 @@ class StockTradingEnv(gym.Env):
         self.cost_pct = float(cost_pct)
 
         self.reward_mode = reward_mode or rl_config.REWARD_MODE
-        if self.reward_mode not in ("excess", "absolute"):
+        if self.reward_mode not in ("excess", "absolute", "risk"):
             raise ValueError(
-                f"reward_mode must be 'excess' or 'absolute', got "
+                f"reward_mode must be 'excess', 'absolute' or 'risk', got "
                 f"{self.reward_mode!r}."
             )
         if reward_scaling is None:
-            reward_scaling = (
-                rl_config.EXCESS_REWARD_SCALING
-                if self.reward_mode == "excess"
-                else rl_config.REWARD_SCALING
-            )
+            reward_scaling = {
+                "excess": rl_config.EXCESS_REWARD_SCALING,
+                "risk": rl_config.RISK_REWARD_SCALING,
+            }.get(self.reward_mode, rl_config.REWARD_SCALING)
         self.reward_scaling = float(reward_scaling)
+
+        self.action_mode = action_mode or rl_config.ACTION_MODE
+        if self.action_mode not in ("trade", "tilt"):
+            raise ValueError(
+                f"action_mode must be 'trade' or 'tilt', got "
+                f"{self.action_mode!r}."
+            )
+        # A book carried in from the previous walk-forward chunk is
+        # continued as it is; only a flat start buys into 1/N.
+        self.carries_book = opening_shares is not None
 
         if opening_shares is None:
             self.opening_shares = np.zeros(self.n_stocks)
@@ -145,20 +168,42 @@ class StockTradingEnv(gym.Env):
                     f"got {self.opening_shares.shape}."
                 )
 
+        self.feature_set = feature_set or rl_config.FEATURE_SET
+        if self.feature_set == "basic":
+            columns = INDICATORS
+        elif self.feature_set == "relative":
+            columns = INDICATORS + RELATIVE_FEATURES
+            absent = [c for c in RELATIVE_FEATURES if c not in df.columns]
+            if absent:
+                raise ValueError(
+                    f"feature_set 'relative' needs columns {absent}; add "
+                    f"them with rl.features.add_relative_features."
+                )
+        else:
+            raise ValueError(
+                f"feature_set must be 'basic' or 'relative', got "
+                f"{self.feature_set!r}."
+            )
+
         # Cache the panel as arrays once. Pulling cross-sections out of
         # a DataFrame every step dominates run time otherwise, and
         # training touches every day thousands of times.
         self._prices = np.empty((self.n_days, self.n_stocks))
-        self._features = np.empty(
-            (self.n_days, self.n_stocks * len(INDICATORS))
-        )
+        self._features = np.empty((self.n_days, self.n_stocks * len(columns)))
         self._turbulence = np.zeros(self.n_days)
         has_turbulence = TURBULENCE in df.columns
 
         for day in range(self.n_days):
             rows = df.loc[day].sort_values("tic")
             self._prices[day] = rows["close"].to_numpy()
-            self._features[day] = rows[INDICATORS].to_numpy().T.reshape(-1)
+            values = rows[columns]
+            if self.feature_set == "relative":
+                # Each signal becomes the stock's percentile among the 30
+                # that day, centred on zero: what matters is where it
+                # stands against the others, which means the same in
+                # every year.
+                values = values.rank(pct=True) - 0.5
+            self._features[day] = values.to_numpy().T.reshape(-1)
             if has_turbulence:
                 # One market-wide value per date, repeated across the
                 # day's rows, so any row will do.
@@ -184,8 +229,10 @@ class StockTradingEnv(gym.Env):
         self.action_space = spaces.Box(
             low=-1.0, high=1.0, shape=(self.n_stocks,), dtype=np.float32
         )
-        # 1 balance + prices + shares + one block per indicator.
-        obs_dim = 1 + 2 * self.n_stocks + self.n_stocks * len(INDICATORS)
+        # Basic: balance + prices + shares + one block per indicator.
+        # Relative: cash share + weights + one block per ranked signal.
+        per_stock = 2 if self.feature_set == "basic" else 1
+        obs_dim = 1 + per_stock * self.n_stocks + self._features.shape[1]
         self.observation_space = spaces.Box(
             low=-np.inf, high=np.inf, shape=(obs_dim,), dtype=np.float32
         )
@@ -218,7 +265,21 @@ class StockTradingEnv(gym.Env):
         Assemble the state vector.
 
         :return: (array) [balance, prices, shares, indicator blocks]
+            under "basic"; [cash share, weights, ranked signal blocks]
+            under "relative"
         """
+        if self.feature_set == "relative":
+            value = self._portfolio_value()
+            held = self.shares * self._prices[self.day]
+            obs = np.concatenate(
+                (
+                    [self.balance / value],
+                    held / value,
+                    self._features[self.day],
+                )
+            )
+            return obs.astype(np.float32)
+
         obs = np.concatenate(
             (
                 [self.balance],
@@ -291,6 +352,51 @@ class StockTradingEnv(gym.Env):
         self.traded_value += outlay
         self.trades += 1
 
+    def _target_weights(self, action: np.ndarray) -> np.ndarray:
+        """
+        Turn a tilt action into portfolio weights.
+
+        :param action: (array) one value per stock in [-1, 1]
+        :return: (array) weights summing to one, each within
+            [1 - k, 1 + k] x 1/N before renormalising
+        """
+        tilt = 1.0 + rl_config.TILT_STRENGTH * action
+        return tilt / tilt.sum()
+
+    def _rebalance_to(self, weights: np.ndarray, value: float) -> None:
+        """
+        Trade the book towards target weights, skipping small gaps.
+
+        The last buy can fall slightly short of its target: the fees on
+        today's trades come out of the cash that would have funded it,
+        and _buy never lets the balance go negative.
+
+        :param weights: (array) target weight per stock
+        :param value: (float) portfolio value to size the targets on
+        """
+        prices = self._prices[self.day]
+        gap = weights * value - self.shares * prices
+        gap[np.abs(gap) < rl_config.TILT_NO_TRADE_BAND * value] = 0.0
+
+        order = np.argsort(gap)
+        for i in order:
+            if gap[i] < 0:
+                self._sell(i, -gap[i])
+        for i in order[::-1]:
+            if gap[i] > 0:
+                self._buy(i, gap[i])
+
+    def _enter_equal_weight(self) -> None:
+        """
+        Spend the opening cash on 1/N of every stock, paying costs.
+
+        Each purchase is sized so that it and its fee fit the budget, so
+        every stock gets the same rupee amount.
+        """
+        each = self.balance / (self.n_stocks * (1.0 + self.cost_pct))
+        for i in range(self.n_stocks):
+            self._buy(i, each)
+
     # -----------------------------------------------------------------
     # Gymnasium API
     # -----------------------------------------------------------------
@@ -310,6 +416,8 @@ class StockTradingEnv(gym.Env):
         self.traded_value = 0.0
         self.trades = 0
         self.gated_days = 0
+        if self.action_mode == "tilt" and not self.carries_book:
+            self._enter_equal_weight()
         self.asset_memory = [self._portfolio_value()]
         self.action_memory = []
 
@@ -345,6 +453,8 @@ class StockTradingEnv(gym.Env):
                 held = self.shares[i]
                 if held > 0:
                     self._sell(i, held * self._prices[self.day][i])
+        elif self.action_mode == "tilt":
+            self._rebalance_to(self._target_weights(action), opening_value)
         else:
             budget = rl_config.max_trade_value(opening_value)
             amounts = action * budget
@@ -373,6 +483,13 @@ class StockTradingEnv(gym.Env):
             own = closing_value / opening_value - 1.0
             benchmark = self._benchmark_step[traded_on]
             reward = (own - benchmark) * self.reward_scaling
+        elif self.reward_mode == "risk":
+            # Mean-variance: the day's return less a penalty on its
+            # square, so swings cost reward whichever way they go.
+            own = closing_value / opening_value - 1.0
+            reward = (
+                own - rl_config.RISK_AVERSION * own**2
+            ) * self.reward_scaling
         else:
             reward = (closing_value - opening_value) * self.reward_scaling
 
