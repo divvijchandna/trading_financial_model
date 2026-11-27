@@ -38,6 +38,12 @@ Strategy* (ICAIF 2020), moved from the Dow 30 to the SENSEX 30.
    sells into a crash and misses the rebound, and it flickers: on
    validation its 129 flagged days formed 69 separate halts, most of
    them a single day, each a full exit and re-entry.
+6. **Validation could not tell PPO configurations apart.** Three
+   further changes, tested over 55 runs, gave no gain beyond the noise
+   on validation, and the best of them on validation (Sharpe 1.01) was
+   the worst on the test re-check (-0.13). Rankings among PPO
+   configurations on three years of validation did not predict the
+   next four and a half.
 
 ## Protocol
 
@@ -126,18 +132,58 @@ Validation figures: [growth and drawdown](docs/figures/compare_validate_equity.p
 - **Execution is idealised.** Fractional shares and close-price fills
   for every strategy alike.
 
+## Improvements tried
+
+After the main comparison, three changes aimed at the agent's diagnosed
+weaknesses were tested on validate - each alone, then every
+combination - against the final gate-off configuration. Five seeds
+each, 55 runs in all (`python -m rl.sweep`).
+
+- **Tilt around 1/N** (`--action-mode tilt`). Each action sets a
+  stock's weight within (1 ± k) x 1/N instead of placing a trade, and
+  the agent starts fully invested at equal weight.
+- **Risk-penalised reward** (`--reward-mode risk`). The day's return
+  less λ times its square, so volatility costs reward.
+- **Relative features** (`--feature-set relative`). Portfolio weights
+  and each stock's daily rank across the 30 on the five indicators plus
+  1-, 3- and 12-1-month momentum and 21-day volatility, in place of raw
+  prices and share counts.
+
+| configuration (validate)        | Sharpe        | turnover/yr |
+|---------------------------------|---------------|-------------|
+| control: PPO, gate off          | 0.95 ± 0.17   | -           |
+| risk, λ = 1 / 3 / 10            | 0.79 / 0.87 / 1.01 | 211-291% |
+| relative features               | 0.77 ± 0.04   | 381%        |
+| tilt, k = 0.25 / 0.5 / 0.75     | 0.65 / 0.60 / 0.50 | 339-1,161% |
+| tilt + risk                     | 0.67 ± 0.01   | 315%        |
+| tilt + relative, all three      | 0.61          | 585%        |
+| risk + relative                 | 0.58 ± 0.07   | 503%        |
+| 1/N buy-hold / min-variance     | 0.67 / 0.91   | 14% / 100%  |
+
+- **No change beat the control by more than its noise.** The best, risk
+  λ = 10, was +0.06 against a noise threshold of about 0.4.
+- **The tilt did what it was built to do, and no more.** It pinned the
+  agent to 1/N and cut the spread across seeds from ±0.17 to ±0.01, but
+  learned no edge: a barely trained smoke run scored 0.70, above every
+  fully trained tilt. The day-to-day wobble in its targets traded 3-12 times the book
+  a year, and the costs explain most of why larger tilts did worse.
+- **Combining the five seeds into one book helps.** Each seed holds a
+  fifth of the capital; their different bets partly cancel, adding
+  0.05-0.16 Sharpe through lower volatility for every untilted
+  configuration (tilted seeds already agree, so it adds nothing).
+- **The validation winner failed on test.** Re-checked on the test
+  period - already seen, so not a held-out result - risk λ = 10 scored
+  -0.13 ± 0.23 (combined -0.09) against the control's 0.11 and 1/N's
+  0.77. Both combined PPO books trail 1/N significantly (p = 0.00 and
+  0.02).
+
 ## What I would try next
 
-Both untested here - the test phase is spent, so any of these would
-need a fresh held-out period.
-
-- **Act as a tilt around 1/N.** Start fully invested at equal weight
-  and let each action move a stock between zero and twice its weight,
-  so an untrained agent holds the benchmark and learning only has to
-  improve on it.
-- **Cross-sectional features.** Rank indicators across the 30 stocks
-  each day and add 1-, 3- and 12-month momentum, so the agent can tell
-  which stocks look better than others rather than seeing each alone.
+- **The same comparison on other markets** - the Nifty 50 and the Dow
+  30 - with the configurations fixed in advance, to test whether the
+  findings hold beyond one index.
+- **A longer history or a larger universe**, since three years of
+  validation could not separate configurations.
 - **Turbulence as an observation** rather than a mechanical override,
   so the agent can learn when caution pays.
 
@@ -153,7 +199,9 @@ python -m rl.compare --phase validate         # pooled comparison
 python -m rl.manifest                         # every run, grouped
 ```
 
-`train_ppo` takes `--phase`, `--reward-mode` and `--turbulence-gate`.
+`train_ppo` takes `--phase`, `--reward-mode`, `--turbulence-gate`,
+`--action-mode` and `--feature-set`; `rl.sweep` runs the improvement
+sweep.
 Each run writes a manifest with its full configuration, git commit and
 a hash of the data under `rl/results/runs/`; `rl.compare` writes a
 markdown report and figures to `rl/results/`.
