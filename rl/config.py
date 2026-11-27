@@ -70,6 +70,70 @@ def max_trade_value(portfolio_value: float) -> float:
     return MAX_TRADE_FRACTION * base
 
 
+# ---------------------------------------------------------------------
+# Action scheme
+# ---------------------------------------------------------------------
+# What an action means.
+#
+#   "trade" - the paper's scheme: each action is a trade, buying or
+#             selling up to MAX_TRADE_FRACTION of the portfolio in that
+#             stock today. Holdings are the sum of every trade so far.
+#   "tilt"  - each action is a TARGET WEIGHT, expressed as a tilt around
+#             equal weight:
+#
+#                 w_i = (1/N) * (1 + TILT_STRENGTH * a_i),  a_i in [-1, 1]
+#
+#             renormalised to sum to one. The episode opens fully
+#             invested at 1/N, and each day the book is traded to the
+#             target.
+#
+# Why the tilt: under "trade" nothing anchors the portfolio, and the
+# agent drifted into concentrated bets (17.3% volatility against 1/N's
+# 15.1% on the test phase). Under "tilt" a fresh policy - whose actions
+# start near zero, as Stable-Baselines3 scales its output layer by 0.01
+# - holds equal weight from day one, and no stock can leave the band
+# [1 - k, 1 + k] x 1/N. Learning only has to find improvements on 1/N,
+# and the worst case is bounded near it.
+#
+# The observation is deliberately left as it is, so a comparison
+# against "trade" measures the action scheme alone.
+ACTION_MODE = "trade"
+
+# k in the formula above. 0.5 lets a stock range from half to one and a
+# half times its equal weight. Too small and the agent cannot differ
+# from 1/N; too large and concentration returns. Tuned on validate.
+TILT_STRENGTH = 0.5
+
+# Gaps between a stock's target and current value smaller than this
+# fraction of the portfolio are not traded. Without it the small daily
+# wobble in the policy's output would trade every stock every day, for
+# nothing but costs. 0.25% of the book is 7.5% of a 1/N position.
+TILT_NO_TRADE_BAND = 0.0025
+
+# ---------------------------------------------------------------------
+# Observation
+# ---------------------------------------------------------------------
+# What the agent sees.
+#
+#   "basic"    - the paper's state: cash, 30 raw prices, 30 share counts
+#                and the five indicators per stock (211 numbers).
+#   "relative" - cash as a share of the book, the 30 current weights,
+#                and for each stock its cross-sectional RANK that day on
+#                the five indicators plus four more signals (see
+#                rl/features.py): 1- and 3-month momentum, 12-1 month
+#                momentum, and 21-day volatility (301 numbers).
+#
+# Why: beating equal weight is a relative problem - which stocks to hold
+# more of than others - but the basic state shows each stock alone. Its
+# raw prices also trend upward for a decade, so late years lie outside
+# anything seen in training, and share counts mean nothing without the
+# price beside them. Weights and ranks say the same thing in any year.
+# Momentum and low volatility are among the best-documented
+# cross-sectional signals in equities (Jegadeesh and Titman 1993 on
+# momentum; the low-volatility effect is the reason minimum variance
+# works).
+FEATURE_SET = "basic"
+
 # Positions are held to fractional shares rather than whole ones. The
 # passive baselines already allocate by rupee amount, so requiring whole
 # shares of the agent alone would hand them an edge it could not match -
@@ -119,6 +183,29 @@ REWARD_SCALING = 100.0 / settings.INITIAL_CAPITAL
 # puts the reward in a range PPO handles comfortably without further
 # tuning.
 EXCESS_REWARD_SCALING = 100.0
+
+# "risk" mode - a mean-variance reward: the day's portfolio return r,
+# less a penalty on its square,
+#
+#     reward = (r - RISK_AVERSION * r^2) * RISK_REWARD_SCALING
+#
+# The agent is scored on Sharpe but, under "absolute", trained on return
+# alone, so it is indifferent to how much risk earned that return. The
+# penalty closes the gap: swings now cost reward, so steadier portfolios
+# are preferred. Mean-variance utility is the textbook way to put risk
+# into an objective; it is chosen here over the differential Sharpe
+# ratio because it has no running estimates to warm up.
+#
+# Scale of the penalty: a typical day here has r around +0.05% on
+# average and r^2 around 1.5e-4 (1.2% daily volatility), so at
+# RISK_AVERSION = 3 the expected penalty, about 4.5e-4, is comparable
+# to the expected return. 1 makes it mild, 10 dominant. Tuned on
+# validate.
+RISK_AVERSION = 3.0
+
+# Return in percentage points, as for the excess reward, so a 1% day
+# scores about 1.
+RISK_REWARD_SCALING = 100.0
 
 # ---------------------------------------------------------------------
 # Train and trade windows
