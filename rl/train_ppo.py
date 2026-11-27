@@ -41,6 +41,7 @@ from data_pipeline.modules.preprocessor import TURBULENCE, load_features
 from rl import config as rl_config
 from rl import manifest
 from rl.env import StockTradingEnv, calibrate_turbulence, prepare_window
+from rl.features import add_relative_features
 
 
 def turbulence_threshold(train_df: pd.DataFrame) -> float:
@@ -196,16 +197,20 @@ def trade(
     # on termination, which would clear the book before it can be read.
     opening = env.asset_memory[0] if env.asset_memory else None
     values, last = [], None
-    traded, cash = [0.0], [capital]
-
     obs = vec.reset()
     if opening is None:
         opening = env.asset_memory[0]
 
+    # Read after the reset, which under the tilt scheme may already have
+    # bought into 1/N: that entry belongs to the opening row.
+    previous = env.traded_value
+    traded, cash = [previous], [env.balance]
+
     while True:
         action, _ = model.predict(obs, deterministic=True)
         obs, _, done, infos = vec.step(action)
-        previous = last["traded_value"] if last is not None else 0.0
+        if last is not None:
+            previous = last["traded_value"]
         last = infos[0]
         values.append(last["portfolio_value"])
         traded.append(last["traded_value"] - previous)
@@ -395,7 +400,7 @@ def main(argv=None) -> int:
     )
     parser.add_argument(
         "--reward-mode",
-        choices=["excess", "absolute"],
+        choices=["excess", "absolute", "risk"],
         default=None,
         help="override rl_config.REWARD_MODE for this run",
     )
@@ -404,6 +409,30 @@ def main(argv=None) -> int:
         choices=["on", "off"],
         default=None,
         help="override rl_config.TURBULENCE_GATE for this run",
+    )
+    parser.add_argument(
+        "--action-mode",
+        choices=["trade", "tilt"],
+        default=None,
+        help="override rl_config.ACTION_MODE for this run",
+    )
+    parser.add_argument(
+        "--tilt-strength",
+        type=float,
+        default=None,
+        help="override rl_config.TILT_STRENGTH (k) for this run",
+    )
+    parser.add_argument(
+        "--risk-aversion",
+        type=float,
+        default=None,
+        help="override rl_config.RISK_AVERSION (lambda) for this run",
+    )
+    parser.add_argument(
+        "--feature-set",
+        choices=["basic", "relative"],
+        default=None,
+        help="override rl_config.FEATURE_SET for this run",
     )
     args = parser.parse_args(argv)
 
@@ -414,6 +443,20 @@ def main(argv=None) -> int:
         rl_config.REWARD_MODE = args.reward_mode
     if args.turbulence_gate is not None:
         rl_config.TURBULENCE_GATE = args.turbulence_gate == "on"
+    if args.action_mode is not None:
+        rl_config.ACTION_MODE = args.action_mode
+    if args.tilt_strength is not None:
+        if not 0.0 < args.tilt_strength < 1.0:
+            # At k >= 1 a weight could reach zero or the tilt sum could
+            # vanish; the scheme is a bounded tilt, not free allocation.
+            parser.error("--tilt-strength must be between 0 and 1")
+        rl_config.TILT_STRENGTH = args.tilt_strength
+    if args.risk_aversion is not None:
+        if args.risk_aversion < 0:
+            parser.error("--risk-aversion must not be negative")
+        rl_config.RISK_AVERSION = args.risk_aversion
+    if args.feature_set is not None:
+        rl_config.FEATURE_SET = args.feature_set
 
     initial_steps, refit_steps = args.timesteps, args.retrain_timesteps
     if args.smoke:
@@ -429,10 +472,24 @@ def main(argv=None) -> int:
     tag = args.tag or ("smoke" if args.smoke else "ppo")
     print(
         f"run '{tag}', seed {args.seed}, reward {rl_config.REWARD_MODE}, "
-        f"gate {'on' if rl_config.TURBULENCE_GATE else 'off'}\n"
+        f"gate {'on' if rl_config.TURBULENCE_GATE else 'off'}, "
+        f"action {rl_config.ACTION_MODE}"
+        + (
+            f" k={rl_config.TILT_STRENGTH}"
+            if rl_config.ACTION_MODE == "tilt"
+            else ""
+        )
+        + (
+            f" lambda={rl_config.RISK_AVERSION}"
+            if rl_config.REWARD_MODE == "risk"
+            else ""
+        )
+        + f", features {rl_config.FEATURE_SET}\n"
     )
 
     df = load_features()
+    if rl_config.FEATURE_SET == "relative":
+        df = add_relative_features(df)
     started = time.time()
     equity, model, stats, activity = walk_forward(
         df, initial_steps, refit_steps, seed=args.seed, phase=args.phase
