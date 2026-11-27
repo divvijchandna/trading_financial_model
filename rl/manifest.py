@@ -80,6 +80,10 @@ INDEX_FIELDS = [
     "turbulence_gate",
     "turbulence_quantile",
     "turbulence_threshold",
+    "action_mode",
+    "tilt_strength",
+    "risk_aversion",
+    "feature_set",
     "max_trade_fraction",
     "transaction_cost_pct",
     "risk_free_rate",
@@ -105,6 +109,21 @@ REFERENCE_BASELINE = "1/N buy-hold"
 # files live, not what was computed.
 _ID_EXCLUDED = {"SEED", "DEFAULT_PHASE"}
 _ID_EXCLUDED_SUFFIXES = ("_DIR", "_ROOT", "_FILE")
+
+# Settings added after runs already existed, with the value that
+# reproduces the old behaviour. At that value they are left out of the
+# ID, so a run under the old behaviour keeps the ID it always had and
+# still pools with its earlier repeats.
+_ID_LEGACY_DEFAULTS = {"ACTION_MODE": "trade", "FEATURE_SET": "basic"}
+
+# Settings that only matter under a given mode, left out otherwise:
+# changing k cannot change a run that does not tilt.
+_ID_ONLY_WHEN = {
+    "TILT_STRENGTH": ("ACTION_MODE", "tilt"),
+    "TILT_NO_TRADE_BAND": ("ACTION_MODE", "tilt"),
+    "RISK_AVERSION": ("REWARD_MODE", "risk"),
+    "RISK_REWARD_SCALING": ("REWARD_MODE", "risk"),
+}
 
 
 def _jsonable(value):
@@ -299,6 +318,19 @@ def reward_mode_of(manifest: dict) -> str:
     return manifest.get("rl_config", {}).get("REWARD_MODE", "absolute")
 
 
+def action_mode_of(manifest: dict) -> str:
+    """
+    Which action scheme a run used.
+
+    ACTION_MODE was introduced with the tilt scheme; a run recorded
+    without it used trades, the only scheme before then.
+
+    :param manifest: (dict) a run manifest
+    :return: (str) "trade" or "tilt"
+    """
+    return manifest.get("rl_config", {}).get("ACTION_MODE", "trade")
+
+
 def config_id(manifest: dict) -> str:
     """
     Hash of everything that should make two runs differ, bar the seed.
@@ -311,11 +343,20 @@ def config_id(manifest: dict) -> str:
     """
 
     def keep(section):
-        return {
-            k: v
-            for k, v in manifest.get(section, {}).items()
-            if k not in _ID_EXCLUDED and not k.endswith(_ID_EXCLUDED_SUFFIXES)
-        }
+        values = manifest.get(section, {})
+        out = {}
+        for k, v in values.items():
+            if k in _ID_EXCLUDED or k.endswith(_ID_EXCLUDED_SUFFIXES):
+                continue
+            if k in _ID_LEGACY_DEFAULTS and v == _ID_LEGACY_DEFAULTS[k]:
+                continue
+            if k in _ID_ONLY_WHEN:
+                switch, needed = _ID_ONLY_WHEN[k]
+                current = values.get(switch, _ID_LEGACY_DEFAULTS.get(switch))
+                if current != needed:
+                    continue
+            out[k] = v
+        return out
 
     runtime = manifest.get("runtime", {})
     payload = {
@@ -391,6 +432,18 @@ def _index_row(manifest: dict) -> dict:
         "turbulence_gate": rl.get("TURBULENCE_GATE"),
         "turbulence_quantile": rl.get("TURBULENCE_QUANTILE"),
         "turbulence_threshold": runtime.get("turbulence_threshold"),
+        "action_mode": action_mode_of(manifest),
+        "tilt_strength": (
+            rl.get("TILT_STRENGTH")
+            if action_mode_of(manifest) == "tilt"
+            else None
+        ),
+        "risk_aversion": (
+            rl.get("RISK_AVERSION")
+            if reward_mode_of(manifest) == "risk"
+            else None
+        ),
+        "feature_set": rl.get("FEATURE_SET", "basic"),
         "max_trade_fraction": rl.get("MAX_TRADE_FRACTION"),
         "transaction_cost_pct": setts.get("TRANSACTION_COST_PCT"),
         "risk_free_rate": setts.get("RISK_FREE_RATE"),
@@ -464,6 +517,10 @@ def summarise(frame: pd.DataFrame) -> pd.DataFrame:
                 "phase": group["phase"].iloc[0],
                 "reward": group["reward_mode"].iloc[0],
                 "gate": group["turbulence_gate"].iloc[0],
+                "action": group["action_mode"].iloc[0],
+                "k": group["tilt_strength"].iloc[0],
+                "lambda": group["risk_aversion"].iloc[0],
+                "features": group["feature_set"].iloc[0],
                 "steps": group["total_timesteps"].iloc[0],
                 "seeds": n,
                 "sharpe_mean": sharpe.mean(),
@@ -503,6 +560,8 @@ def main() -> int:
         "reward_mode",
         "seed",
         "turbulence_gate",
+        "action_mode",
+        "feature_set",
         "sharpe_ratio",
         "sharpe_vs_1n",
         "cumulative_return",
